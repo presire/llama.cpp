@@ -2531,6 +2531,29 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
     }
     GGML_ASSERT(id_to_token.size() == token_to_id.size());
 
+    // hazkey: SPM vocabularies trained on literal spaces (e.g. jinen-v2) have a normal " " token
+    // and no normal token containing U+2581, so escaping ' ' to U+2581 could only produce byte
+    // fallback tokens that differ from the original tokenizer. Keep spaces literal for them.
+    if (type == LLAMA_VOCAB_TYPE_SPM) {
+        bool has_literal_space  = false;
+        bool has_escaped_space  = false;
+        for (const auto & token_data : id_to_token) {
+            if (!(token_data.attr & LLAMA_TOKEN_ATTR_NORMAL)) {
+                continue;
+            }
+            if (token_data.text == " ") {
+                has_literal_space = true;
+            }
+            if (token_data.text.find("\xe2\x96\x81") != std::string::npos) {
+                has_escaped_space = true;
+                break;
+            }
+        }
+        if (has_literal_space && !has_escaped_space) {
+            escape_whitespaces = false;
+        }
+    }
+
     // hybriddna: the marker suffix kept k-mer ids distinct in token_to_id; erase
     // it from id_to_token so the k-mers detokenize to the bare DNA sequence. The
     // k-mers are the block right after <oov>, so only scan from there.
@@ -3445,7 +3468,9 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
-                        llama_escape_whitespace(text);
+                        if (escape_whitespaces) {
+                            llama_escape_whitespace(text);
+                        }
                         llm_tokenizer_spm_session session(vocab);
                         session.tokenize(text, output);
                         is_prev_special = false;
@@ -3656,7 +3681,9 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
                 }
                 if (attr & LLAMA_TOKEN_ATTR_NORMAL) {
                     std::string result = token_text;
-                    llama_unescape_whitespace(result);
+                    if (escape_whitespaces) {
+                        llama_unescape_whitespace(result);
+                    }
                     return _try_copy(result.data(), result.size());
                 }
                 if (attr & LLAMA_TOKEN_ATTR_BYTE) {
