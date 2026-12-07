@@ -4106,3 +4106,265 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
+
+// hazkey: multi-column Q5_K / Q6_K x Q8_K dot products, see ggml_vec_dot_q5_K_q8_K_mc in quants.h
+#if defined(GGML_VEC_DOT_K_MC)
+
+// same integer math as the __AVX2__ branch of ggml_vec_dot_q5_K_q8_K / ggml_vec_dot_q6_K_q8_K
+#define GGML_MC_DOT_AVX2(s16, a, b) _mm256_madd_epi16((s16), _mm256_maddubs_epi16((a), (b)))
+
+#if defined(GGML_VEC_DOT_K_MC_VNNI512)
+
+// 512-bit VNNI: dpbusd sums 4 products in int32. Q5_K / Q6_K values never saturate int16 in maddubs,
+// so after folding the two 256-bit halves the int32 lane sums are equal to the AVX2 path.
+#define GGML_MC_FN(t, nc) ggml_##t##_mcz##nc
+#define GGML_MC_Z2(lo, hi) _mm512_inserti64x4(_mm512_castsi256_si512(lo), (hi), 1)
+#define GGML_MC_ZDOT(sz, a, b) _mm512_mullo_epi32((sz), _mm512_dpbusd_epi32(_mm512_setzero_si512(), (a), (b)))
+#define GGML_MC_ZFOLD(z) _mm256_add_epi32(_mm512_castsi512_si256(z), _mm512_extracti64x4_epi64((z), 1))
+#define GGML_Q5K_MCZ(NC) \
+static void ggml_q5k_mcz##NC(int n, float * GGML_RESTRICT s, size_t ss, const block_q5_K * GGML_RESTRICT x, const block_q8_K * const * ys) { \
+    static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303; \
+    const int nb = n / QK_K; uint32_t utmp[4]; \
+    const __m256i m4 = _mm256_set1_epi8(0xF); const __m128i mzero = _mm_setzero_si128(); const __m256i mone = _mm256_set1_epi8(1); \
+    __m256 acc[NC]; float summs[NC]; \
+    for (int c = 0; c < NC; c++) { acc[c] = _mm256_setzero_ps(); summs[c] = 0.f; } \
+    for (int i = 0; i < nb; ++i) { \
+        const uint8_t * GGML_RESTRICT q5 = x[i].qs; \
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d), xdmin = GGML_CPU_FP16_TO_FP32(x[i].dmin); \
+        memcpy(utmp, x[i].scales, 12); \
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4); \
+        const uint32_t uaux = utmp[1] & kmask1; \
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4); \
+        utmp[2] = uaux; utmp[0] &= kmask1; \
+        const __m256i ms = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0])); \
+        const __m128i mins = _mm256_extracti128_si256(ms, 1); \
+        for (int c = 0; c < NC; c++) { \
+            const float dmin = -ys[c][i].d * xdmin; \
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*)ys[c][i].bsums); \
+            const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1)); \
+            const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(_mm_madd_epi16(mins, q8s), mzero), mzero); \
+            summs[c] += dmin * _mm_extract_epi32(hsum, 0); \
+        } \
+        const uint8_t * sc = (const uint8_t *) utmp; \
+        const __m256i hbits = _mm256_loadu_si256((const __m256i*)x[i].qh); \
+        __m256i hmask = mone; __m512i sumz[NC]; \
+        for (int c = 0; c < NC; c++) sumz[c] = _mm512_setzero_si512(); \
+        int bit = 0; \
+        for (int j = 0; j < QK_K/64; ++j) { \
+            const __m512i sz = GGML_MC_Z2(_mm256_set1_epi32(sc[2*j+0]), _mm256_set1_epi32(sc[2*j+1])); \
+            const __m256i q5bits = _mm256_loadu_si256((const __m256i*)q5); q5 += 32; \
+            const __m256i a0 = _mm256_add_epi8(_mm256_and_si256(q5bits, m4), _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4)); \
+            hmask = _mm256_slli_epi16(hmask, 1); \
+            const __m256i a1 = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4), _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4)); \
+            hmask = _mm256_slli_epi16(hmask, 1); \
+            const __m512i a = GGML_MC_Z2(a0, a1); \
+            for (int c = 0; c < NC; c++) { \
+                const __m512i b = _mm512_loadu_si512((const void *)(ys[c][i].qs + 64*j)); \
+                sumz[c] = _mm512_add_epi32(sumz[c], GGML_MC_ZDOT(sz, a, b)); \
+            } \
+        } \
+        for (int c = 0; c < NC; c++) { \
+            const float d = ys[c][i].d * xd; \
+            acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(GGML_MC_ZFOLD(sumz[c])), acc[c]); \
+        } \
+    } \
+    for (int c = 0; c < NC; c++) s[c*ss] = hsum_float_8(acc[c]) + summs[c]; \
+}
+#define GGML_MC_S32(v) _mm256_srai_epi32(_mm256_slli_epi32((v), 16), 16)
+#define GGML_Q6K_MCZ(NC) \
+static void ggml_q6k_mcz##NC(int n, float * GGML_RESTRICT s, size_t ss, const block_q6_K * GGML_RESTRICT x, const block_q8_K * const * ys) { \
+    const int nb = n / QK_K; \
+    const __m256i m3 = _mm256_set1_epi8(3); const __m256i m15 = _mm256_set1_epi8(15); \
+    __m256 acc[NC]; \
+    for (int c = 0; c < NC; c++) acc[c] = _mm256_setzero_ps(); \
+    for (int i = 0; i < nb; ++i) { \
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d); \
+        const uint8_t * GGML_RESTRICT q4 = x[i].ql; \
+        const uint8_t * GGML_RESTRICT qh = x[i].qh; \
+        const __m128i scales = _mm_loadu_si128((const __m128i*)x[i].scales); \
+        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales); \
+        __m512i sumz[NC]; \
+        for (int c = 0; c < NC; c++) sumz[c] = _mm512_setzero_si512(); \
+        int is = 0; \
+        for (int j = 0; j < QK_K/128; ++j) { \
+            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*)q4); q4 += 32; \
+            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*)q4); q4 += 32; \
+            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*)qh); qh += 32; \
+            const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4); \
+            const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(12)), 2); \
+            const __m256i q4h_2 = _mm256_and_si256(q4bitsH, _mm256_set1_epi8(48)); \
+            const __m256i q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(-64)), 2); \
+            const __m256i q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0); \
+            const __m256i q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1); \
+            const __m256i q4_2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2); \
+            const __m256i q4_3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3); \
+            const __m512i z01 = GGML_MC_Z2(GGML_MC_S32(_mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(is + 0)))), GGML_MC_S32(_mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(is + 1))))); \
+            const __m512i z23 = GGML_MC_Z2(GGML_MC_S32(_mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(is + 2)))), GGML_MC_S32(_mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(is + 3))))); \
+            is += 4; \
+            const __m512i a01 = GGML_MC_Z2(q4_0, q4_1), a23 = GGML_MC_Z2(q4_2, q4_3); \
+            for (int c = 0; c < NC; c++) { \
+                const int8_t * q8 = ys[c][i].qs + 128*j; \
+                sumz[c] = _mm512_add_epi32(sumz[c], GGML_MC_ZDOT(z01, a01, _mm512_loadu_si512((const void *)(q8 + 0)))); \
+                sumz[c] = _mm512_add_epi32(sumz[c], GGML_MC_ZDOT(z23, a23, _mm512_loadu_si512((const void *)(q8 + 64)))); \
+            } \
+        } \
+        for (int c = 0; c < NC; c++) { \
+            const float d = ys[c][i].d * xd; \
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*)ys[c][i].bsums); \
+            const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5); \
+            const __m256i si = _mm256_sub_epi32(GGML_MC_ZFOLD(sumz[c]), q8sclsub); \
+            acc[c] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(si), acc[c]); \
+        } \
+    } \
+    for (int c = 0; c < NC; c++) s[c*ss] = hsum_float_8(acc[c]); \
+}
+GGML_Q5K_MCZ(2)
+GGML_Q5K_MCZ(3)
+GGML_Q5K_MCZ(4)
+GGML_Q6K_MCZ(2)
+GGML_Q6K_MCZ(3)
+GGML_Q6K_MCZ(4)
+
+#else
+
+// AVX2: unpack weights and scales once, then do the same per-column math as the single-column kernel
+#define GGML_MC_FN(t, nc) ggml_##t##_mc##nc
+
+#define GGML_Q5K_MC(NC) \
+static void ggml_q5k_mc##NC(int n, float * GGML_RESTRICT s, size_t ss, const block_q5_K * GGML_RESTRICT x, const block_q8_K * const * ys) { \
+    static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303; \
+    const int nb = n / QK_K; uint32_t utmp[4]; \
+    const __m256i m4 = _mm256_set1_epi8(0xF); const __m128i mzero = _mm_setzero_si128(); const __m256i mone = _mm256_set1_epi8(1); \
+    __m256 acc[NC]; float summs[NC]; \
+    for (int c = 0; c < NC; c++) { acc[c] = _mm256_setzero_ps(); summs[c] = 0.f; } \
+    for (int i = 0; i < nb; ++i) { \
+        const uint8_t * GGML_RESTRICT q5 = x[i].qs; \
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d), xdmin = GGML_CPU_FP16_TO_FP32(x[i].dmin); \
+        memcpy(utmp, x[i].scales, 12); \
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4); \
+        const uint32_t uaux = utmp[1] & kmask1; \
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4); \
+        utmp[2] = uaux; utmp[0] &= kmask1; \
+        const __m256i ms = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0])); \
+        const __m128i mins = _mm256_extracti128_si256(ms, 1); \
+        for (int c = 0; c < NC; c++) { \
+            const float dmin = -ys[c][i].d * xdmin; \
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*)ys[c][i].bsums); \
+            const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1)); \
+            const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(_mm_madd_epi16(mins, q8s), mzero), mzero); \
+            summs[c] += dmin * _mm_extract_epi32(hsum, 0); \
+        } \
+        const __m128i sc128 = _mm256_extracti128_si256(ms, 0); \
+        const __m256i scales = MM256_SET_M128I(sc128, sc128); \
+        const __m256i hbits = _mm256_loadu_si256((const __m256i*)x[i].qh); \
+        __m256i hmask = mone, sumi[NC]; \
+        for (int c = 0; c < NC; c++) sumi[c] = _mm256_setzero_si256(); \
+        int bit = 0; \
+        for (int j = 0; j < QK_K/64; ++j) { \
+            const __m256i s0 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2*j+0)); \
+            const __m256i s1 = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2*j+1)); \
+            const __m256i q5bits = _mm256_loadu_si256((const __m256i*)q5); q5 += 32; \
+            const __m256i a0 = _mm256_add_epi8(_mm256_and_si256(q5bits, m4), _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4)); \
+            hmask = _mm256_slli_epi16(hmask, 1); \
+            const __m256i a1 = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4), _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4)); \
+            hmask = _mm256_slli_epi16(hmask, 1); \
+            for (int c = 0; c < NC; c++) { \
+                const int8_t * q8 = ys[c][i].qs + 64*j; \
+                const __m256i b0 = _mm256_loadu_si256((const __m256i*)q8); \
+                const __m256i b1 = _mm256_loadu_si256((const __m256i*)(q8 + 32)); \
+                __m256i p0 = GGML_MC_DOT_AVX2(s0, a0, b0); \
+                __m256i p1 = GGML_MC_DOT_AVX2(s1, a1, b1); \
+                sumi[c] = _mm256_add_epi32(sumi[c], _mm256_add_epi32(p0, p1)); \
+            } \
+        } \
+        for (int c = 0; c < NC; c++) { \
+            const float d = ys[c][i].d * xd; \
+            acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[c]), acc[c]); \
+        } \
+    } \
+    for (int c = 0; c < NC; c++) s[c*ss] = hsum_float_8(acc[c]) + summs[c]; \
+}
+
+#define GGML_Q6K_MC(NC) \
+static void ggml_q6k_mc##NC(int n, float * GGML_RESTRICT s, size_t ss, const block_q6_K * GGML_RESTRICT x, const block_q8_K * const * ys) { \
+    const int nb = n / QK_K; \
+    const __m256i m3 = _mm256_set1_epi8(3); const __m256i m15 = _mm256_set1_epi8(15); \
+    __m256 acc[NC]; \
+    for (int c = 0; c < NC; c++) acc[c] = _mm256_setzero_ps(); \
+    for (int i = 0; i < nb; ++i) { \
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d); \
+        const uint8_t * GGML_RESTRICT q4 = x[i].ql; \
+        const uint8_t * GGML_RESTRICT qh = x[i].qh; \
+        const __m128i scales = _mm_loadu_si128((const __m128i*)x[i].scales); \
+        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales); \
+        __m256i sumi[NC]; \
+        for (int c = 0; c < NC; c++) sumi[c] = _mm256_setzero_si256(); \
+        int is = 0; \
+        for (int j = 0; j < QK_K/128; ++j) { \
+            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*)q4); q4 += 32; \
+            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*)q4); q4 += 32; \
+            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*)qh); qh += 32; \
+            const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4); \
+            const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(12)), 2); \
+            const __m256i q4h_2 = _mm256_and_si256(q4bitsH, _mm256_set1_epi8(48)); \
+            const __m256i q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(-64)), 2); \
+            const __m256i q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0); \
+            const __m256i q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1); \
+            const __m256i q4_2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2); \
+            const __m256i q4_3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3); \
+            const __m256i sc0 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(is + 0))); \
+            const __m256i sc1 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(is + 1))); \
+            const __m256i sc2 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(is + 2))); \
+            const __m256i sc3 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(is + 3))); \
+            is += 4; \
+            for (int c = 0; c < NC; c++) { \
+                const int8_t * q8 = ys[c][i].qs + 128*j; \
+                __m256i p16_0 = GGML_MC_DOT_AVX2(sc0, q4_0, _mm256_loadu_si256((const __m256i*)(q8 +  0))); \
+                __m256i p16_1 = GGML_MC_DOT_AVX2(sc1, q4_1, _mm256_loadu_si256((const __m256i*)(q8 + 32))); \
+                __m256i p16_2 = GGML_MC_DOT_AVX2(sc2, q4_2, _mm256_loadu_si256((const __m256i*)(q8 + 64))); \
+                __m256i p16_3 = GGML_MC_DOT_AVX2(sc3, q4_3, _mm256_loadu_si256((const __m256i*)(q8 + 96))); \
+                sumi[c] = _mm256_add_epi32(sumi[c], _mm256_add_epi32(p16_0, p16_1)); \
+                sumi[c] = _mm256_add_epi32(sumi[c], _mm256_add_epi32(p16_2, p16_3)); \
+            } \
+        } \
+        for (int c = 0; c < NC; c++) { \
+            const float d = ys[c][i].d * xd; \
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*)ys[c][i].bsums); \
+            const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5); \
+            const __m256i si = _mm256_sub_epi32(sumi[c], q8sclsub); \
+            acc[c] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(si), acc[c]); \
+        } \
+    } \
+    for (int c = 0; c < NC; c++) s[c*ss] = hsum_float_8(acc[c]); \
+}
+
+GGML_Q5K_MC(2)
+GGML_Q5K_MC(3)
+GGML_Q5K_MC(4)
+GGML_Q6K_MC(2)
+GGML_Q6K_MC(3)
+GGML_Q6K_MC(4)
+
+#endif
+
+void ggml_vec_dot_q5_K_q8_K_mc(int n, float * GGML_RESTRICT s, size_t ss, const void * GGML_RESTRICT vx, const block_q8_K * const * vy, int nc) {
+    const block_q5_K * x = (const block_q5_K *) vx;
+    switch (nc) {
+        case 2: GGML_MC_FN(q5k, 2)(n, s, ss, x, vy); break;
+        case 3: GGML_MC_FN(q5k, 3)(n, s, ss, x, vy); break;
+        case 4: GGML_MC_FN(q5k, 4)(n, s, ss, x, vy); break;
+        default: GGML_ABORT("nc must be 2..4");
+    }
+}
+
+void ggml_vec_dot_q6_K_q8_K_mc(int n, float * GGML_RESTRICT s, size_t ss, const void * GGML_RESTRICT vx, const block_q8_K * const * vy, int nc) {
+    const block_q6_K * x = (const block_q6_K *) vx;
+    switch (nc) {
+        case 2: GGML_MC_FN(q6k, 2)(n, s, ss, x, vy); break;
+        case 3: GGML_MC_FN(q6k, 3)(n, s, ss, x, vy); break;
+        case 4: GGML_MC_FN(q6k, 4)(n, s, ss, x, vy); break;
+        default: GGML_ABORT("nc must be 2..4");
+    }
+}
+
+#endif // GGML_VEC_DOT_K_MC

@@ -101,6 +101,17 @@ void ggml_vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
+// hazkey: multi-column GEMV for Q5_K / Q6_K. Unpack one weight row once and use it for 2..4 columns.
+// Each column result is bit-identical to ggml_vec_dot_q5_K_q8_K / ggml_vec_dot_q6_K_q8_K.
+#if defined(__AVX2__)
+#define GGML_VEC_DOT_K_MC 1
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
+#define GGML_VEC_DOT_K_MC_VNNI512 1
+#endif
+void ggml_vec_dot_q5_K_q8_K_mc(int n, float * GGML_RESTRICT s, size_t ss, const void * GGML_RESTRICT vx, const block_q8_K * const * vy, int nc);
+void ggml_vec_dot_q6_K_q8_K_mc(int n, float * GGML_RESTRICT s, size_t ss, const void * GGML_RESTRICT vx, const block_q8_K * const * vy, int nc);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

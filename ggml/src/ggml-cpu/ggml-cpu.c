@@ -1209,6 +1209,45 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
 
+#if defined(GGML_VEC_DOT_K_MC)
+    // hazkey: reuse each unpacked Q5_K / Q6_K weight row for up to 4 columns (same tiles and output as below)
+    if (!params->use_ref && num_rows_per_vec_dot == 1 &&
+        (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+        ir1_end - ir1_start >= 2) {
+        void (* const vec_dot_mc)(int, float * GGML_RESTRICT, size_t, const void * GGML_RESTRICT, const block_q8_K * const *, int) =
+            type == GGML_TYPE_Q5_K ? ggml_vec_dot_q5_K_q8_K_mc : ggml_vec_dot_q6_K_q8_K_mc;
+        float tmp_mc[4 * 16];
+        GGML_ASSERT(4 * blck_0 <= (int64_t) (sizeof(tmp_mc) / sizeof(tmp_mc[0])));
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+            const int64_t iir1_end = MIN(iir1 + blck_1, ir1_end);
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+                const int64_t iir0_end = MIN(iir0 + blck_0, ir0_end);
+                for (int64_t ir1 = iir1; ir1 < iir1_end; ir1 += 4) {
+                    const int nc = (int) MIN(4, iir1_end - ir1);
+                    const block_q8_K * src1_cols[4];
+                    for (int c = 0; c < nc; ++c) {
+                        src1_cols[c] = (const block_q8_K *) ((const char *) wdata + (ir1 + c) * src1_col_stride);
+                    }
+                    for (int64_t ir0 = iir0; ir0 < iir0_end; ++ir0) {
+                        const char * src0_row = (const char *) src0->data + ir0 * nb01;
+                        if (nc > 1) {
+                            vec_dot_mc((int) ne00, &tmp_mc[ir0 - iir0], blck_0, src0_row, src1_cols, nc);
+                        } else {
+                            vec_dot((int) ne00, &tmp_mc[ir0 - iir0], 0, src0_row, 0, src1_cols[0], 0, 1);
+                        }
+                    }
+                    for (int c = 0; c < nc; ++c) {
+                        float * dst_col = (float *) ((char *) dst->data + (ir1 + c) * nb1);
+                        memcpy(&dst_col[iir0], tmp_mc + c * blck_0, (iir0_end - iir0) * sizeof(float));
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
