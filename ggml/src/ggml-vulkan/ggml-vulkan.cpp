@@ -4,6 +4,12 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 
+// hazkey: 融合の自己検査でテンソルを確保するため
+#include "ggml-alloc.h"
+
+// hazkey: hz_fused.comp のプッシュ定数の大きさ (hz_fused_pc と一致させる)
+static constexpr uint32_t HZ_FUSED_PC_SIZE = 10 * sizeof(uint32_t);
+
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -3956,6 +3962,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_nc_f16_f32, "mul_mat_vec_nc_f16_f32", mul_mat_vec_nc_f16_f32_len, mul_mat_vec_nc_f16_f32_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_nc_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
+    // hazkey: 要素演算の融合のパイプライン
+    ggml_vk_create_pipeline(device, device->pipeline_norm_mul_add_f32, "norm_mul_add_f32", norm_mul_add_f32_len, norm_mul_add_f32_data, "main", 4, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_hz_lerp_f32, "hz_lerp_f32", hz_lerp_f32_len, hz_lerp_f32_data, "main", 4, HZ_FUSED_PC_SIZE, {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_hz_relu_sqr_f32, "hz_relu_sqr_f32", hz_relu_sqr_f32_len, hz_relu_sqr_f32_data, "main", 2, HZ_FUSED_PC_SIZE, {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
 
     // hazkey: AMD stays on the shared-memory reduction. The subgroup variant costs ~1 s more shader compile on RADV with a cold cache
@@ -6593,7 +6603,8 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
         ctx->transfer_cmd_pool.init(ctx->device, ctx->device->transfer_queue.get());
     }
 
-    if (vk_perf_logger_enabled) {
+    // hazkey: 自己検査の一時コンテキストでは計測と統計を取らない
+    if (vk_perf_logger_enabled && !ctx->hz_in_selftest) {
         ctx->perf_logger = std::unique_ptr<vk_perf_logger>(new vk_perf_logger(ctx->device));
     }
 
@@ -12897,6 +12908,384 @@ void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_NORM, std::move(p));
 }
 
+// hazkey: 要素演算の融合 (NORM + MUL + ADD、RWKV7 のトークンシフトと relu²)
+// 形の判定は割り当て前のグラフでも使えるように、アドレスに依らない部分だけで行う
+// アドレスの整列は実行時の判定で別に確かめる
+
+/**
+ * @brief 融合の系統を使うかどうかを返す
+ *
+ * 自己検査に合格した系統だけを使う
+ * 自己検査の一時コンテキストでは強制の指定に従う
+ */
+static bool ggml_vk_hz_fusion_enabled(const ggml_backend_vk_context * ctx, hz_fusion_family family) {
+    if (ctx->device->disable_fusion) {
+        return false;
+    }
+    if (ctx->hz_force != HZ_FUSION_FORCE_DEFAULT) {
+        return ctx->hz_force == HZ_FUSION_FORCE_ON;
+    }
+    return ctx->device->hz_fusion_state[family].load(std::memory_order_acquire) == HZ_FUSION_PASSED;
+}
+
+/**
+ * @brief 256要素ずつのワークグループで1次元にディスパッチできるかを返す
+ *
+ * 256の倍数へ切り上げた要素数も32ビットに収める
+ */
+static bool ggml_vk_hz_dispatch_fits(const vk_device & device, int64_t ne) {
+    return ne > 0 && (uint64_t)ne <= UINT32_MAX - 255 &&
+           CEIL_DIV((uint64_t)ne, (uint64_t)256) <= device->properties.limits.maxComputeWorkGroupCount[0];
+}
+
+/**
+ * @brief 融合の最後の ADD を、直後の RMS_NORM が読むかを返す
+ *
+ * その ADD は既存の ADD + RMS_NORM の部分和の経路を使うため、融合しない
+ */
+static bool ggml_vk_hz_feeds_rms_norm(const vk_device & device, const struct ggml_cgraph * cgraph, int last_idx) {
+    if (!device->add_rms_fusion || last_idx + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * next = cgraph->nodes[last_idx + 1];
+    return next->op == GGML_OP_RMS_NORM && next->src[0] == cgraph->nodes[last_idx];
+}
+
+/**
+ * @brief NORM + MUL + ADD の形を判定する
+ *
+ * 重みとバイアスは1行分で、出力は連続している必要がある
+ */
+static bool ggml_vk_hz_norm_mul_add_shape_ok(const vk_device & device, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_can_fuse(cgraph, node_idx, norm_mul_add_pattern) || ggml_vk_hz_feeds_rms_norm(device, cgraph, node_idx + 2)) {
+        return false;
+    }
+    const ggml_tensor * norm = cgraph->nodes[node_idx];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * add  = cgraph->nodes[node_idx + 2];
+    if (norm->type != GGML_TYPE_F32 || norm->src[0]->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * b = add->src[0] == mul  ? add->src[1] : add->src[0];
+    if (w == norm || b == mul) {
+        return false;
+    }
+    for (const ggml_tensor * t : { w, b }) {
+        if (t->type != GGML_TYPE_F32 || t->ne[0] != norm->ne[0] || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
+            t->nb[0] != sizeof(float)) {
+            return false;
+        }
+    }
+    // 空のテンソルは、他の系統と同じく融合しない
+    return ggml_nelements(add) > 0 && ggml_is_contiguous(add);
+}
+
+/**
+ * @brief NORM + MUL + ADD を実行時に融合できるかを返す
+ */
+static bool ggml_vk_hz_can_fuse_norm_mul_add(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_vk_hz_fusion_enabled(ctx, HZ_FUSION_NORM_MUL_ADD) || !ggml_vk_hz_norm_mul_add_shape_ok(ctx->device, cgraph, node_idx)) {
+        return false;
+    }
+    const ggml_tensor * norm = cgraph->nodes[node_idx];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * add  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * b = add->src[0] == mul  ? add->src[1] : add->src[0];
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ norm->src[0], w, b, add }) {
+        if (get_misalign_bytes(ctx, t) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief NORM + MUL + ADD を1回のディスパッチで実行する
+ */
+static void ggml_vk_norm_mul_add(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * norm = cgraph->nodes[node_idx];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 1];
+    ggml_tensor * add        = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * src0 = norm->src[0];
+    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * b = add->src[0] == mul  ? add->src[1] : add->src[0];
+
+    vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, add);
+    p.param1 = ggml_get_op_params_f32(norm, 0);
+    init_pushconst_fastdiv(p);
+    init_pushconst_tensor_offsets(ctx, p, src0, nullptr, nullptr, nullptr, add);
+
+    vk_pipeline pipeline = ctx->device->pipeline_norm_mul_add_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    // NORM 単体と同じく1行を1ワークグループで処理する
+    const uint32_t nr = ggml_nrows(src0);
+    std::array<uint32_t, 3> elements;
+    if (nr > 262144) {
+        elements = { 512, 512, CEIL_DIV(nr, 262144) };
+    } else if (nr > 512) {
+        elements = { 512, CEIL_DIV(nr, 512), 1 };
+    } else {
+        elements = { nr, 1, 1 };
+    }
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {
+            ggml_vk_tensor_subbuffer(ctx, src0, true),
+            ggml_vk_tensor_subbuffer(ctx, add, true),
+            ggml_vk_tensor_subbuffer(ctx, w),
+            ggml_vk_tensor_subbuffer(ctx, b),
+        }, p, elements);
+    ctx->hz_fired[HZ_FIRE_NORM_MUL_ADD]++;
+}
+
+/// hazkey: hz_fused.comp のプッシュ定数 (ストライドは float 単位)
+struct hz_fused_pc {
+    uint32_t total, n0, n1, n2, n3, xp_nb1, xp_nb2, cur_nb1, cur_nb2, w_nb3;
+};
+static_assert(sizeof(hz_fused_pc) == HZ_FUSED_PC_SIZE, "hz_fused_pc とパイプラインのプッシュ定数の大きさが合わない");
+
+/// hazkey: 融合する lerp の入出力
+struct hz_lerp_tensors {
+    const ggml_tensor * xp;
+    const ggml_tensor * cur;
+    const ggml_tensor * w;
+    const ggml_tensor * dst;
+};
+
+/**
+ * @brief SUB(x_prev, cur) [REPEAT] MUL(w) ADD(cur) の形を判定し、入出力を取り出す
+ *
+ * n_ops が3なら REPEAT なし、4なら REPEAT で4番目の次元へ複製する
+ * 割り当て前のグラフでも使える
+ */
+static bool ggml_vk_hz_lerp_shape_ok(const vk_device & device, const struct ggml_cgraph * cgraph, int node_idx, int n_ops, hz_lerp_tensors * out) {
+    if (n_ops == 3) {
+        if (!ggml_can_fuse(cgraph, node_idx, hz_lerp3_pattern)) {
+            return false;
+        }
+    } else {
+        // REPEAT の前後で形が変わるため、ggml_can_fuse の形の一致は使えない
+        if (n_ops != 4 || node_idx + 4 > cgraph->n_nodes) {
+            return false;
+        }
+        for (int k = 0; k < 4; ++k) {
+            const ggml_tensor * nd = cgraph->nodes[node_idx + k];
+            if (nd->op != hz_lerp4_pattern.begin()[k] || (nd->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                return false;
+            }
+            if (k < 3 && !ggml_node_has_n_uses(cgraph, node_idx + k, 1)) {
+                return false;
+            }
+            if (k > 0 && nd->src[0] != cgraph->nodes[node_idx + k - 1] && nd->src[1] != cgraph->nodes[node_idx + k - 1]) {
+                return false;
+            }
+        }
+    }
+
+    if (ggml_vk_hz_feeds_rms_norm(device, cgraph, node_idx + n_ops - 1)) {
+        return false;
+    }
+
+    const ggml_tensor * sub    = cgraph->nodes[node_idx];
+    const ggml_tensor * mul_in = n_ops == 4 ? cgraph->nodes[node_idx + 1] : sub;
+    const ggml_tensor * mul    = cgraph->nodes[node_idx + n_ops - 2];
+    const ggml_tensor * add    = cgraph->nodes[node_idx + n_ops - 1];
+    const ggml_tensor * xp  = sub->src[0];
+    const ggml_tensor * cur = sub->src[1];
+    const ggml_tensor * w   = mul->src[0] == mul_in ? mul->src[1] : mul->src[0];
+    const ggml_tensor * other = add->src[0] == mul ? add->src[1] : add->src[0];
+    if (w == mul_in || other != cur) {
+        return false;
+    }
+    if (mul_in != sub && (mul_in->src[0] != sub || mul_in->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { sub, mul, add, xp, cur, w }) {
+        if (t->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    const ggml_tensor * dst = add;
+    if (!ggml_are_same_shape(xp, cur) || cur->ne[3] != 1 ||
+        dst->ne[0] != cur->ne[0] || dst->ne[1] != cur->ne[1] || dst->ne[2] != cur->ne[2]) {
+        return false;
+    }
+    if (!ggml_are_same_shape(mul_in, mul) || !ggml_are_same_shape(mul, dst) || (n_ops == 3 && dst->ne[3] != 1)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (w->ne[0] != cur->ne[0] || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != dst->ne[3]) {
+        return false;
+    }
+    for (const ggml_tensor * t : { xp, cur, w }) {
+        if (t->nb[0] != sizeof(float) || ggml_nbytes(t) / sizeof(float) > UINT32_MAX) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * t : { xp, cur }) {
+        if (t->nb[1] % sizeof(float) || t->nb[2] % sizeof(float)) {
+            return false;
+        }
+    }
+    if (w->nb[3] % sizeof(float) || !ggml_vk_hz_dispatch_fits(device, ggml_nelements(dst))) {
+        return false;
+    }
+    if (out) {
+        *out = { xp, cur, w, dst };
+    }
+    return true;
+}
+
+/**
+ * @brief lerp を実行時に融合できるかを返す
+ */
+static bool ggml_vk_hz_can_fuse_lerp(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, int n_ops) {
+    hz_lerp_tensors t;
+    if (!ggml_vk_hz_fusion_enabled(ctx, HZ_FUSION_LERP) || !ggml_vk_hz_lerp_shape_ok(ctx->device, cgraph, node_idx, n_ops, &t)) {
+        return false;
+    }
+    return get_misalign_bytes(ctx, t.xp) == 0 && get_misalign_bytes(ctx, t.cur) == 0 &&
+           get_misalign_bytes(ctx, t.w) == 0 && get_misalign_bytes(ctx, t.dst) == 0;
+}
+
+/**
+ * @brief lerp (SUB [REPEAT] MUL ADD) を1回のディスパッチで実行する
+ */
+static void ggml_vk_hz_lerp(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, int n_ops) {
+    hz_lerp_tensors t;
+    const bool ok = ggml_vk_hz_lerp_shape_ok(ctx->device, cgraph, node_idx, n_ops, &t);
+    GGML_ASSERT(ok);
+    hz_fused_pc pc = {
+        (uint32_t)ggml_nelements(t.dst), (uint32_t)t.dst->ne[0], (uint32_t)t.dst->ne[1], (uint32_t)t.dst->ne[2], (uint32_t)t.dst->ne[3],
+        (uint32_t)(t.xp->nb[1] / sizeof(float)), (uint32_t)(t.xp->nb[2] / sizeof(float)),
+        (uint32_t)(t.cur->nb[1] / sizeof(float)), (uint32_t)(t.cur->nb[2] / sizeof(float)),
+        (uint32_t)(t.w->nb[3] / sizeof(float)),
+    };
+    vk_pipeline pipeline = ctx->device->pipeline_hz_lerp_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {
+            ggml_vk_tensor_subbuffer(ctx, t.xp),
+            ggml_vk_tensor_subbuffer(ctx, t.cur),
+            ggml_vk_tensor_subbuffer(ctx, t.w),
+            ggml_vk_tensor_subbuffer(ctx, t.dst),
+        }, pc, { CEIL_DIV(pc.total, 256u) * 256u, 1, 1 });
+    ctx->hz_fired[n_ops == 4 ? HZ_FIRE_LERP4 : HZ_FIRE_LERP3]++;
+}
+
+/**
+ * @brief RELU + SQR の形を判定する
+ */
+static bool ggml_vk_hz_relu_sqr_shape_ok(const vk_device & device, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_can_fuse(cgraph, node_idx, hz_relu_sqr_pattern)) {
+        return false;
+    }
+    const ggml_tensor * u = cgraph->nodes[node_idx];
+    const ggml_tensor * q = cgraph->nodes[node_idx + 1];
+    if (ggml_get_unary_op(u) != GGML_UNARY_OP_RELU || q->src[0] != u) {
+        return false;
+    }
+    if (u->type != GGML_TYPE_F32 || u->src[0]->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32) {
+        return false;
+    }
+    return ggml_is_contiguous(u->src[0]) && ggml_is_contiguous(q) && ggml_vk_hz_dispatch_fits(device, ggml_nelements(q));
+}
+
+/**
+ * @brief RELU + SQR を実行時に融合できるかを返す
+ */
+static bool ggml_vk_hz_can_fuse_relu_sqr(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_vk_hz_fusion_enabled(ctx, HZ_FUSION_RELU_SQR) || !ggml_vk_hz_relu_sqr_shape_ok(ctx->device, cgraph, node_idx)) {
+        return false;
+    }
+    return get_misalign_bytes(ctx, cgraph->nodes[node_idx]->src[0]) == 0 && get_misalign_bytes(ctx, cgraph->nodes[node_idx + 1]) == 0;
+}
+
+/**
+ * @brief RELU + SQR を1回のディスパッチで実行する
+ */
+static void ggml_vk_hz_relu_sqr(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * u = cgraph->nodes[node_idx];
+    const ggml_tensor * q = cgraph->nodes[node_idx + 1];
+    hz_fused_pc pc = {};
+    pc.total = (uint32_t)ggml_nelements(q);
+    vk_pipeline pipeline = ctx->device->pipeline_hz_relu_sqr_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {
+            ggml_vk_tensor_subbuffer(ctx, u->src[0]),
+            ggml_vk_tensor_subbuffer(ctx, q),
+        }, pc, { CEIL_DIV(pc.total, 256u) * 256u, 1, 1 });
+    ctx->hz_fired[HZ_FIRE_RELU_SQR]++;
+}
+
+/**
+ * @brief 位置 i から融合できる要素演算を判定し、融合する命令数を返す
+ *
+ * 融合しないときは0を返す
+ * 出力と同じ領域を読んでよい入力を、ノードごとに op_srcs_fused_elementwise へ設定する
+ */
+static int ggml_vk_hz_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i,
+        bool * op_srcs_fused_elementwise, const char ** fusion_string) {
+    if (ggml_vk_hz_can_fuse_lerp(ctx, cgraph, i, 4)) {
+        // 4番目の次元へ複製するため、出力と重なる入力は許さない
+        std::fill_n(op_srcs_fused_elementwise, 4, false);
+        *fusion_string = "HZ_LERP4";
+        return 4;
+    }
+    if (ggml_vk_hz_can_fuse_lerp(ctx, cgraph, i, 3)) {
+        const ggml_tensor * sub = cgraph->nodes[i];
+        op_srcs_fused_elementwise[0] = ggml_is_contiguous(sub->src[0]) && ggml_is_contiguous(sub->src[1]);
+        op_srcs_fused_elementwise[1] = false;
+        op_srcs_fused_elementwise[2] = ggml_is_contiguous(sub->src[1]);
+        *fusion_string = "HZ_LERP3";
+        return 3;
+    }
+    if (ggml_vk_hz_can_fuse_relu_sqr(ctx, cgraph, i)) {
+        std::fill_n(op_srcs_fused_elementwise, 2, true);
+        *fusion_string = "HZ_RELU_SQR";
+        return 2;
+    }
+    if (ggml_vk_hz_can_fuse_norm_mul_add(ctx, cgraph, i)) {
+        op_srcs_fused_elementwise[0] = ggml_is_contiguous(cgraph->nodes[i]->src[0]);
+        op_srcs_fused_elementwise[1] = true;
+        op_srcs_fused_elementwise[2] = true;
+        *fusion_string = "NORM_MUL_ADD";
+        return 3;
+    }
+    return 0;
+}
+
+/**
+ * @brief グラフの位置 i から始まる融合の系統と命令数を返す
+ *
+ * 割り当てに依らない形の判定だけを使う
+ * 自己検査の起動とグラフの並べ替えで使う
+ */
+static int ggml_vk_hz_match_shape(const vk_device & device, const struct ggml_cgraph * cgraph, int i, hz_fusion_family * family) {
+    if (ggml_vk_hz_lerp_shape_ok(device, cgraph, i, 4, nullptr)) {
+        *family = HZ_FUSION_LERP;
+        return 4;
+    }
+    if (ggml_vk_hz_lerp_shape_ok(device, cgraph, i, 3, nullptr)) {
+        *family = HZ_FUSION_LERP;
+        return 3;
+    }
+    if (ggml_vk_hz_relu_sqr_shape_ok(device, cgraph, i)) {
+        *family = HZ_FUSION_RELU_SQR;
+        return 2;
+    }
+    if (ggml_vk_hz_norm_mul_add_shape_ok(device, cgraph, i)) {
+        *family = HZ_FUSION_NORM_MUL_ADD;
+        return 3;
+    }
+    return 0;
+}
+
 void ggml_vk_group_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     const int * int_op_params = (const int *)dst->op_params;
     const float * float_op_params = (const float *)dst->op_params;
@@ -14519,7 +14908,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             ctx->unsynced_nodes_read.clear();
             ggml_vk_sync_buffers(ctx, compute_ctx);
 
-            if (vk_perf_logger_enabled && vk_perf_logger_concurrent) {
+            // hazkey: 自己検査の一時コンテキストでは計測と統計を取らない
+            if (vk_perf_logger_enabled && !ctx->hz_in_selftest && vk_perf_logger_concurrent) {
                 ctx->query_node_idx[ctx->query_idx] = node_idx;
                 compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
                 ggml_vk_sync_buffers(ctx, compute_ctx);
@@ -14595,6 +14985,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_out_prod(ctx, compute_ctx, src0, src1, node);
         break;
     case GGML_OP_SUB:
+        // hazkey: 融合した lerp
+        if (ctx->num_additional_fused_ops) {
+            ggml_vk_hz_lerp(ctx, compute_ctx, cgraph, node_idx, ctx->num_additional_fused_ops + 1);
+            break;
+        }
         ggml_vk_sub(ctx, compute_ctx, src0, src1, node);
 
         break;
@@ -14702,6 +15097,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_NORM:
+        // hazkey: 融合した NORM + MUL + ADD
+        if (ctx->num_additional_fused_ops == 2) {
+            ggml_vk_norm_mul_add(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         ggml_vk_norm(ctx, compute_ctx, src0, node);
 
         break;
@@ -14729,6 +15129,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             // sigmoid -> scale -> hc_post: the shader computes the post weights from the sigmoid's input
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], cgraph->nodes[node_idx + 1], hc_post->src[3], hc_post, node);
+            break;
+        }
+        // hazkey: 融合した RELU + SQR
+        if (ctx->num_additional_fused_ops && cgraph->nodes[node_idx + 1]->op == GGML_OP_SQR) {
+            ggml_vk_hz_relu_sqr(ctx, compute_ctx, cgraph, node_idx);
             break;
         }
         if (ctx->num_additional_fused_ops) {
@@ -15141,7 +15546,8 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
         ctx->transfer_cmd_pool.destroy(ctx->device->device);
     }
-    if (vk_perf_logger_enabled) {
+    // hazkey: 自己検査の一時コンテキストでは計測と統計を取らない
+    if (vk_perf_logger_enabled && !ctx->hz_in_selftest) {
         ctx->perf_logger->print_timings(true);
     }
 }
@@ -16544,16 +16950,25 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+// hazkey: 融合の自己検査 (定義はバックエンドの関数表の後)
+static void ggml_vk_hz_fusion_selftest_if_needed(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph);
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
-    ctx->device->diag_cgraph = nullptr;
-    ctx->device->diag_prev_start = -1;
-    ctx->device->diag_prev_end = -1;
+    // hazkey: 融合の自己検査を初回だけ行う
+    ggml_vk_hz_fusion_selftest_if_needed(ctx, cgraph);
 
-    if (vk_instance.debug_utils_support) {
-        ctx->device->debug_cmdbuf_idx = 0;
+    // hazkey: 自己検査の一時コンテキストはデバイスの診断情報を書き換えない
+    if (!ctx->hz_in_selftest) {
+        ctx->device->diag_cgraph = nullptr;
+        ctx->device->diag_prev_start = -1;
+        ctx->device->diag_prev_end = -1;
+
+        if (vk_instance.debug_utils_support) {
+            ctx->device->debug_cmdbuf_idx = 0;
+        }
     }
 
     // queue scope, so it encloses every submit this evaluation makes.
@@ -16580,7 +16995,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ggml_vk_submit_transfer_ctx(ctx);
 
     vk_context compute_ctx;
-    if (vk_perf_logger_enabled) {
+    // hazkey: 自己検査の一時コンテキストでは計測と統計を取らない
+    if (vk_perf_logger_enabled && !ctx->hz_in_selftest) {
         // allocate/resize the query pool
         if (ctx->num_queries < cgraph->n_nodes + 1) {
             if (ctx->query_pool) {
@@ -16661,9 +17077,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
             ctx->device->device.resetFences({ ctx->fence });
             ctx->submit_pending = false;
-            ctx->device->diag_cgraph = cgraph;
-            ctx->device->diag_prev_start = start;
-            ctx->device->diag_prev_end = end;
+            // hazkey: 自己検査の一時コンテキストはデバイスの診断情報を書き換えない
+            if (!ctx->hz_in_selftest) {
+                ctx->device->diag_cgraph = cgraph;
+                ctx->device->diag_prev_start = start;
+                ctx->device->diag_prev_end = end;
+            }
         }
         first_node_in_batch = true;
         submitted_nodes = 0;
@@ -16784,6 +17203,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
                 fusion_string = "RMS_NORM_MUL_ADD_MUL";
                 std::fill_n(op_srcs_fused_elementwise, 4, true);
+            } else if (const int hz_n = ggml_vk_hz_can_fuse(ctx, cgraph, i, op_srcs_fused_elementwise, &fusion_string); hz_n > 0) {
+                // hazkey: 要素演算の融合
+                ctx->num_additional_fused_ops = hz_n - 1;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_pattern)) {
                 ctx->num_additional_fused_ops = 2;
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD;
@@ -16972,7 +17394,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
 
-        if (vk_perf_logger_enabled && enqueued) {
+        // hazkey: 自己検査の一時コンテキストでは計測と統計を取らない
+        if (vk_perf_logger_enabled && !ctx->hz_in_selftest && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
             if (!vk_perf_logger_concurrent) {
                 // track a single node/fusion for the current query
@@ -16988,7 +17411,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         if (enqueued) {
-            if (fusion_string && ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) {
+            // hazkey: 自己検査の一時コンテキストでは計測と統計を取らない
+            if (fusion_string && !ctx->hz_in_selftest && ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) {
                 std::string label = fusion_string;
                 if (cgraph->nodes[i]->op == GGML_OP_ADD) {
                     label += "_" + std::to_string(ctx->num_additional_fused_ops + 1);
@@ -17017,7 +17441,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     ctx->last_total_flops = total_flops;
 
-    if (vk_perf_logger_enabled) {
+    // hazkey: 自己検査の一時コンテキストでは計測と統計を取らない
+    if (vk_perf_logger_enabled && !ctx->hz_in_selftest) {
         // End the command buffer and submit/wait
         GGML_ASSERT(!ctx->compute_ctx.expired());
         compute_ctx = ctx->compute_ctx.lock();
@@ -17073,6 +17498,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 {
     VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+
+    // hazkey: 並べ替えの判断に合否を使うため、自己検査を先に済ませる
+    ggml_vk_hz_fusion_selftest_if_needed(ctx, graph);
 
     if (ctx->device->disable_graph_optimize) {
         return;
@@ -17171,6 +17599,19 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             }
         };
 
+        // hazkey: 有効な系統で、形が融合の条件を満たす要素演算のパターンを返す
+        auto const &hz_pattern = [&](int start) -> const std::initializer_list<ggml_op> * {
+            hz_fusion_family family;
+            const int n = ggml_vk_hz_match_shape(ctx->device, graph, start, &family);
+            if (n == 0 || !ggml_vk_hz_fusion_enabled(ctx, family)) {
+                return nullptr;
+            }
+            const std::initializer_list<ggml_op> * pattern =
+                family == HZ_FUSION_LERP     ? (n == 4 ? &hz_lerp4_pattern : &hz_lerp3_pattern) :
+                family == HZ_FUSION_RELU_SQR ? &hz_relu_sqr_pattern : &norm_mul_add_pattern;
+            return match_pattern(*pattern, start) ? pattern : nullptr;
+        };
+
         auto const &keep_topk_moe_pattern = [&](const std::initializer_list<ggml_op> &pattern) -> bool {
             if (!match_pattern(pattern, first_unused)) {
                 return false;
@@ -17213,6 +17654,14 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         if (keep_pattern(rms_norm_mul_add_pattern)) {
+            continue;
+        }
+        // hazkey: 要素演算の融合は並べ替えずに残し、外部入力を融合の出力まで生かす
+        if (const std::initializer_list<ggml_op> * hz = hz_pattern(first_unused)) {
+            if (params && params->add_alloc_dep) {
+                add_pattern_alloc_deps(*hz, first_unused + (int) hz->size() - 1);
+            }
+            keep_pattern(*hz);
             continue;
         }
         if (keep_pattern(rms_norm_mul_rope_view_set_rows_pattern)) {
@@ -17271,6 +17720,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 in_qsa_pattern(j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
+                // hazkey: 要素演算の融合
+                hz_pattern(j) != nullptr ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
@@ -17540,6 +17991,306 @@ static ggml_backend_i ggml_backend_vk_interface = {
 static ggml_guid_t ggml_backend_vk_guid() {
     static ggml_guid guid = { 0xb8, 0xf7, 0x4f, 0x86, 0x40, 0x3c, 0xe1, 0x02, 0x91, 0xc8, 0xdd, 0xe9, 0x02, 0x3f, 0xc0, 0x2b };
     return &guid;
+}
+
+/// hazkey: 自己検査の系統名 (ログ用)
+static const char * ggml_vk_hz_family_name(hz_fusion_family family) {
+    switch (family) {
+        case HZ_FUSION_NORM_MUL_ADD: return "NORM_MUL_ADD";
+        case HZ_FUSION_LERP:         return "HZ_LERP";
+        case HZ_FUSION_RELU_SQR:     return "HZ_RELU_SQR";
+        default:                     return "?";
+    }
+}
+
+/**
+ * @brief 自己検査の入力を作る固定の種の擬似乱数
+ *
+ * 仮数部が詰まった値を返し、2のべき乗や整数を避ける
+ */
+struct hz_selftest_rng {
+    uint64_t s = 0x9e3779b97f4a7c15ull;
+
+    float next() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        const int32_t v = (int32_t)(s >> 40) - (1 << 23);
+        return (float)v / (float)(1 << 23) * 1.3712891f;
+    }
+};
+
+/// hazkey: 自己検査のグラフと、入力に書く値と、比べる出力
+struct hz_selftest_graph {
+    std::vector<std::pair<ggml_tensor *, std::vector<float>>> inputs;
+    std::vector<ggml_tensor *> outputs;
+    uint32_t expected[HZ_FIRE_COUNT] {};
+};
+
+/**
+ * @brief 入力テンソルを作り、書き込む値を登録する
+ *
+ * row_mean は行ごとに足す平均 (NORM の mean * mean の寄与を大きくするため)
+ */
+static ggml_tensor * ggml_vk_hz_selftest_input(ggml_context * gctx, hz_selftest_graph & g, hz_selftest_rng & rng,
+                                               int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, float row_mean = 0.0f) {
+    ggml_tensor * t = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, ne0, ne1, ne2, ne3);
+    std::vector<float> v(ggml_nelements(t));
+    for (size_t i = 0; i < v.size(); ++i) {
+        v[i] = rng.next() + row_mean;
+    }
+    // 0 も混ぜる
+    v[v.size() / 2] = 0.0f;
+    g.inputs.emplace_back(t, std::move(v));
+    return t;
+}
+
+/**
+ * @brief 刻みの大きい親テンソルから、オフセット0の非連続の3次元ビューを作る
+ *
+ * オフセットを付けると記憶域の整列に合わず融合が拒否されるため、0にする
+ */
+static ggml_tensor * ggml_vk_hz_selftest_strided(ggml_context * gctx, hz_selftest_graph & g, hz_selftest_rng & rng,
+                                                 int64_t ne0, int64_t ne1, int64_t ne2, float row_mean = 0.0f) {
+    ggml_tensor * parent = ggml_vk_hz_selftest_input(gctx, g, rng, ne0 + 8, ne1 + 1, ne2, 1, row_mean);
+    return ggml_view_3d(gctx, parent, ne0, ne1, ne2, parent->nb[1], parent->nb[2], 0);
+}
+
+/**
+ * @brief 系統ごとに、モデルのグラフと同じ形の演算を組む
+ *
+ * 幅は768と、BLOCK_SIZE の倍数でない1000の2通り
+ */
+static void ggml_vk_hz_selftest_build(ggml_context * gctx, hz_fusion_family family, hz_selftest_graph & g) {
+    hz_selftest_rng rng;
+    std::vector<ggml_tensor *> outs;
+    const float eps = 1e-5f;
+
+    switch (family) {
+        case HZ_FUSION_NORM_MUL_ADD:
+            for (int64_t width : { 768, 1000 }) {
+                ggml_tensor * x = ggml_vk_hz_selftest_input(gctx, g, rng, width, 3, 2, 1, 0.7f);
+                ggml_tensor * w = ggml_vk_hz_selftest_input(gctx, g, rng, width, 1, 1, 1);
+                ggml_tensor * b = ggml_vk_hz_selftest_input(gctx, g, rng, width, 1, 1, 1);
+                outs.push_back(ggml_add(gctx, ggml_mul(gctx, ggml_norm(gctx, x, eps), w), b));
+            }
+            {
+                // 入力が非連続でも NORM の添字の計算が合うことを確かめる
+                ggml_tensor * x = ggml_vk_hz_selftest_strided(gctx, g, rng, 1000, 3, 2, 0.7f);
+                ggml_tensor * w = ggml_vk_hz_selftest_input(gctx, g, rng, 1000, 1, 1, 1);
+                ggml_tensor * b = ggml_vk_hz_selftest_input(gctx, g, rng, 1000, 1, 1, 1);
+                outs.push_back(ggml_add(gctx, ggml_mul(gctx, ggml_norm(gctx, x, eps), w), b));
+            }
+            g.expected[HZ_FIRE_NORM_MUL_ADD] = 3;
+            break;
+        case HZ_FUSION_LERP:
+            for (int strided = 0; strided < 2; ++strided) {
+                for (int64_t width : { 768, 1000 }) {
+                    if (strided && width == 768) {
+                        continue;
+                    }
+                    for (int64_t n_rep : { 6, 1 }) {
+                        ggml_tensor * xp = strided ? ggml_vk_hz_selftest_strided(gctx, g, rng, width, 3, 2)
+                                                   : ggml_vk_hz_selftest_input(gctx, g, rng, width, 3, 2, 1);
+                        ggml_tensor * cur = ggml_vk_hz_selftest_input(gctx, g, rng, width, 3, 2, 1);
+                        ggml_tensor * w   = ggml_vk_hz_selftest_input(gctx, g, rng, width, 1, 1, n_rep);
+                        ggml_tensor * sx  = ggml_sub(gctx, xp, cur);
+                        if (n_rep > 1) {
+                            ggml_tensor * dummy = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, width, 3, 2, n_rep);
+                            sx = ggml_repeat(gctx, sx, dummy);
+                        }
+                        outs.push_back(ggml_add(gctx, ggml_mul(gctx, sx, w), cur));
+                    }
+                }
+            }
+            g.expected[HZ_FIRE_LERP4] = 3;
+            g.expected[HZ_FIRE_LERP3] = 3;
+            break;
+        case HZ_FUSION_RELU_SQR:
+            for (int64_t width : { 768, 1000 }) {
+                ggml_tensor * x = ggml_vk_hz_selftest_input(gctx, g, rng, width, 3, 2, 1);
+                // 負・0・-0・正を明示的に入れる
+                std::vector<float> & v = g.inputs.back().second;
+                v[0] = -1.7182817f;
+                v[1] = 0.0f;
+                v[2] = -0.0f;
+                v[3] = 1.4142135f;
+                outs.push_back(ggml_sqr(gctx, ggml_relu(gctx, x)));
+            }
+            g.expected[HZ_FIRE_RELU_SQR] = 2;
+            break;
+        default:
+            break;
+    }
+    for (ggml_tensor * t : outs) {
+        ggml_set_output(t);
+    }
+    g.outputs = std::move(outs);
+}
+
+/**
+ * @brief 融合あり・なしで同じグラフを計算し、出力がビット単位で一致するかを確かめる
+ *
+ * 呼び出し元の文脈は使わず、一時的なコンテキストで計算する
+ * @return 合格なら nullptr、不合格ならその理由
+ */
+static const char * ggml_vk_hz_fusion_selftest(const vk_device & device, hz_fusion_family family) {
+    ggml_backend_vk_context tmp_ctx;
+    // 再入を防ぐため、初期化の前に立てる
+    tmp_ctx.hz_in_selftest = true;
+    try {
+        ggml_vk_init(&tmp_ctx, device->idx);
+    } catch (...) {
+        // 作成済みのフェンス・セマフォ・コマンドプールを解放してから、不合格として伝える
+        // 未作成のハンドルは空なので、解放しても何もしない
+        if (tmp_ctx.device) {
+            tmp_ctx.device->device.destroyFence(tmp_ctx.fence);
+            tmp_ctx.device->device.destroyFence(tmp_ctx.almost_ready_fence);
+            tmp_ctx.compute_cmd_pool.destroy(tmp_ctx.device->device);
+            if (tmp_ctx.device->async_use_transfer_queue) {
+                tmp_ctx.device->device.destroySemaphore(tmp_ctx.transfer_semaphore.s);
+                tmp_ctx.transfer_cmd_pool.destroy(tmp_ctx.device->device);
+            }
+        }
+        throw;
+    }
+
+    struct cleanup_t {
+        ggml_backend_vk_context * ctx;
+        ggml_context * gctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ~cleanup_t() {
+            // GPU の完了を待ってからテンソルを解放する
+            // デストラクタの外へ例外を出さない
+            try {
+                ggml_vk_cleanup(ctx);
+            } catch (...) {
+            }
+            if (buf) {
+                ggml_backend_buffer_free(buf);
+            }
+            if (gctx) {
+                ggml_free(gctx);
+            }
+        }
+    } cleanup { &tmp_ctx };
+
+    ggml_backend tmp_backend {
+        /* .guid    = */ ggml_backend_vk_guid(),
+        /* .iface   = */ ggml_backend_vk_interface,
+        /* .device  = */ nullptr,
+        /* .context = */ &tmp_ctx,
+    };
+
+    ggml_init_params params = {
+        /* .mem_size   = */ 128 * ggml_tensor_overhead() + ggml_graph_overhead(),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    cleanup.gctx = ggml_init(params);
+    if (!cleanup.gctx) {
+        return "context allocation";
+    }
+
+    hz_selftest_graph g;
+    ggml_vk_hz_selftest_build(cleanup.gctx, family, g);
+    ggml_cgraph * graph = ggml_new_graph(cleanup.gctx);
+    for (ggml_tensor * t : g.outputs) {
+        ggml_build_forward_expand(graph, t);
+    }
+
+    cleanup.buf = ggml_backend_alloc_ctx_tensors_from_buft(cleanup.gctx, &device->buffer_type);
+    if (!cleanup.buf) {
+        return "buffer allocation";
+    }
+    for (const auto & in : g.inputs) {
+        ggml_backend_tensor_set(in.first, in.second.data(), 0, in.second.size() * sizeof(float));
+    }
+
+    std::vector<std::vector<uint8_t>> results[2];
+    for (int pass = 0; pass < 2; ++pass) {
+        tmp_ctx.hz_force = pass == 0 ? HZ_FUSION_FORCE_ON : HZ_FUSION_FORCE_OFF;
+        std::fill_n(tmp_ctx.hz_fired, (size_t) HZ_FIRE_COUNT, 0u);
+        if (ggml_backend_vk_graph_compute(&tmp_backend, graph) != GGML_STATUS_SUCCESS) {
+            return "compute";
+        }
+        ggml_backend_vk_synchronize(&tmp_backend);
+        for (int k = 0; k < HZ_FIRE_COUNT; ++k) {
+            if (tmp_ctx.hz_fired[k] != (pass == 0 ? g.expected[k] : 0u)) {
+                return "fusion did not fire as expected";
+            }
+        }
+        for (ggml_tensor * t : g.outputs) {
+            std::vector<uint8_t> out(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, out.data(), 0, out.size());
+            results[pass].push_back(std::move(out));
+            if (pass == 0) {
+                // 2回目が書かなかった場合に一致しないよう、番兵値で上書きする
+                std::fill(out.begin(), out.end(), (uint8_t) 0xff);
+                ggml_backend_tensor_set(t, out.data(), 0, out.size());
+            }
+        }
+    }
+    for (size_t i = 0; i < results[0].size(); ++i) {
+        if (memcmp(results[0][i].data(), results[1][i].data(), results[0][i].size()) != 0) {
+            return "output mismatch";
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * @brief グラフに未検査の系統の融合の形があれば、その系統の自己検査を1回だけ行う
+ *
+ * 結果はデバイスごと・系統ごとに保持する
+ * 不合格の系統は融合を使わない
+ */
+static void ggml_vk_hz_fusion_selftest_if_needed(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
+    const vk_device & device = ctx->device;
+    if (device->disable_fusion || ctx->hz_in_selftest) {
+        return;
+    }
+    bool pending = false;
+    for (int f = 0; f < HZ_FUSION_FAMILY_COUNT; ++f) {
+        pending = pending || device->hz_fusion_state[f].load(std::memory_order_acquire) == HZ_FUSION_UNTESTED;
+    }
+    if (!pending) {
+        return;
+    }
+
+    bool found[HZ_FUSION_FAMILY_COUNT] {};
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        hz_fusion_family family;
+        if (ggml_vk_hz_match_shape(device, cgraph, i, &family) > 0) {
+            found[family] = true;
+        }
+    }
+    for (int f = 0; f < HZ_FUSION_FAMILY_COUNT; ++f) {
+        if (!found[f] || device->hz_fusion_state[f].load(std::memory_order_acquire) != HZ_FUSION_UNTESTED) {
+            continue;
+        }
+        const hz_fusion_family family = (hz_fusion_family) f;
+        std::call_once(device->hz_fusion_once[f], [&device, family]() {
+            const auto t0 = std::chrono::steady_clock::now();
+            const char * reason = "exception";
+            try {
+                reason = ggml_vk_hz_fusion_selftest(device, family);
+            } catch (const std::exception & e) {
+                GGML_LOG_WARN("ggml_vulkan: hazkey fusion self-test (%s): %s\n", ggml_vk_hz_family_name(family), e.what());
+            } catch (...) {
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (reason == nullptr) {
+                device->hz_fusion_state[family].store(HZ_FUSION_PASSED, std::memory_order_release);
+                GGML_LOG_INFO("ggml_vulkan: hazkey fusion self-test (%s) on %s: passed (%.1f ms)\n",
+                              ggml_vk_hz_family_name(family), device->name.c_str(), ms);
+            } else {
+                device->hz_fusion_state[family].store(HZ_FUSION_FAILED, std::memory_order_release);
+                GGML_LOG_WARN("ggml_vulkan: hazkey fusion self-test (%s) on %s: failed (%s), fusion disabled\n",
+                              ggml_vk_hz_family_name(family), device->name.c_str(), reason);
+            }
+        });
+    }
 }
 
 static void ggml_vk_start_keepalive(ggml_backend_vk_context * ctx) {

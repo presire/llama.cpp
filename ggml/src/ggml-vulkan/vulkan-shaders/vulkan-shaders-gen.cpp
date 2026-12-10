@@ -898,6 +898,10 @@ void process_shaders() {
 
     // Norms
     string_to_spv("norm_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+    // hazkey: 要素演算の融合のシェーダ
+    string_to_spv("norm_mul_add_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"NORM_MUL_ADD_FUSION", "1"}}));
+    string_to_spv("hz_lerp_f32", "hz_fused.comp", {{"HZ_LERP", "1"}});
+    string_to_spv("hz_relu_sqr_f32", "hz_fused.comp", {{"HZ_RELU_SQR", "1"}});
     string_to_spv("group_norm_f32", "group_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     for (bool use_subgroups : {false, true}) {
         const std::string suffix = use_subgroups ? "_subgroup" : "";

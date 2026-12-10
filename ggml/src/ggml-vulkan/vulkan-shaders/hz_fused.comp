@@ -1,0 +1,67 @@
+#version 450
+
+// hazkey: RWKV7 の要素演算の融合
+// HZ_LERP はトークンシフトの SUB + [REPEAT] + MUL + ADD、HZ_RELU_SQR は UNARY(RELU) + SQR を1回で計算する
+// 各演算は融合前と同じ順序で別々に丸め、結果をビット一致させる
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint total;
+    uint n0; uint n1; uint n2; uint n3;
+    uint xp_nb1; uint xp_nb2;
+    uint cur_nb1; uint cur_nb2;
+    uint w_nb3;
+} p;
+
+#if defined(HZ_LERP)
+layout (binding = 0) readonly buffer XP {float data_xp[];};
+layout (binding = 1) readonly buffer CUR {float data_cur[];};
+layout (binding = 2) readonly buffer W {float data_w[];};
+layout (binding = 3) writeonly buffer D {float data_d[];};
+
+/**
+ * @brief cur + (xp - cur) * w を演算ごとに丸めて計算する
+ *
+ * FMA への縮約を禁じるため precise をこの関数に閉じ込める
+ */
+float lerp_noc(float xp, float cur, float w) {
+    precise float s = xp - cur;
+    precise float m = s * w;
+    precise float r = m + cur;
+    return r;
+}
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.total) {
+        return;
+    }
+    // 出力は連続で、[i3] は REPEAT の複製の番号 (lerp3 では常に0)
+    const uint i0 = idx % p.n0;
+    uint t = idx / p.n0;
+    const uint i1 = t % p.n1;
+    t /= p.n1;
+    const uint i2 = t % p.n2;
+    const uint i3 = t / p.n2;
+    const float xp  = data_xp[i0 + i1 * p.xp_nb1 + i2 * p.xp_nb2];
+    const float cur = data_cur[i0 + i1 * p.cur_nb1 + i2 * p.cur_nb2];
+    const float w   = data_w[i0 + i3 * p.w_nb3];
+    data_d[idx] = lerp_noc(xp, cur, w);
+}
+#endif
+
+#if defined(HZ_RELU_SQR)
+layout (binding = 0) readonly buffer A {float data_a[];};
+layout (binding = 1) writeonly buffer D {float data_d[];};
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.total) {
+        return;
+    }
+    // unary.comp の op_relu と op_sqr と同じ式
+    const float r = max(data_a[idx], 0.0f);
+    data_d[idx] = r * r;
+}
+#endif

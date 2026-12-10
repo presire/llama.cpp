@@ -8,7 +8,29 @@
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
+// hazkey: NORM + MUL + ADD の融合 (重みとバイアスは1行分)
+#if NORM_MUL_ADD_FUSION
+layout (binding = 2) readonly buffer W {float data_w[];};
+layout (binding = 3) readonly buffer B {float data_bias[];};
+#endif
+
 shared vec2 sum[BLOCK_SIZE];
+
+// hazkey: 融合時の MUL + ADD
+#if NORM_MUL_ADD_FUSION
+/**
+ * @brief 乗算と加算を別々に丸める
+ *
+ * FMA への縮約を禁じて、MUL と ADD を分けて実行した結果とビット一致させる
+ * precise をこの関数に閉じ込める
+ * main に置くと総和の計算にも波及し、NORM 単体と結果が変わる
+ */
+float mul_add_noc(float v, float w, float b) {
+    precise float m = v * w;
+    precise float r = m + b;
+    return r;
+}
+#endif
 
 void main() {
     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
@@ -41,6 +63,11 @@ void main() {
     const float inv_std = inversesqrt(var + p.param1);
 
     [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+// hazkey: 融合時は重みとバイアスを適用する
+#if NORM_MUL_ADD_FUSION
+        data_d[d_base + i0*p.nb10] = D_TYPE(mul_add_noc((float(data_a[a_base + i0*p.nb00]) - mean) * inv_std, data_w[i0], data_bias[i0]));
+#else
         data_d[d_base + i0*p.nb10] = D_TYPE((float(data_a[a_base + i0*p.nb00]) - mean) * inv_std);
+#endif
     }
 }

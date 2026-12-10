@@ -604,6 +604,44 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { G
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
 
+// hazkey: 要素演算の融合のパターン
+// LayerNorm と RWKV7 のトークンシフト (lerp) と relu² を1回のディスパッチにまとめる
+static constexpr std::initializer_list<ggml_op> norm_mul_add_pattern        { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD };
+static constexpr std::initializer_list<ggml_op> hz_lerp3_pattern            { GGML_OP_SUB, GGML_OP_MUL, GGML_OP_ADD };
+static constexpr std::initializer_list<ggml_op> hz_lerp4_pattern            { GGML_OP_SUB, GGML_OP_REPEAT, GGML_OP_MUL, GGML_OP_ADD };
+static constexpr std::initializer_list<ggml_op> hz_relu_sqr_pattern         { GGML_OP_UNARY, GGML_OP_SQR };
+
+/// hazkey: 自己検査の単位となる融合の系統
+enum hz_fusion_family {
+    HZ_FUSION_NORM_MUL_ADD,
+    HZ_FUSION_LERP,
+    HZ_FUSION_RELU_SQR,
+    HZ_FUSION_FAMILY_COUNT,
+};
+
+/// hazkey: 系統ごとの自己検査の結果
+enum hz_fusion_status : int {
+    HZ_FUSION_UNTESTED,
+    HZ_FUSION_PASSED,
+    HZ_FUSION_FAILED,
+};
+
+/// hazkey: 自己検査の一時文脈で使う融合の強制
+enum hz_fusion_force {
+    HZ_FUSION_FORCE_DEFAULT,
+    HZ_FUSION_FORCE_ON,
+    HZ_FUSION_FORCE_OFF,
+};
+
+/// hazkey: 実行関数が数える融合の発火の種類
+enum hz_fusion_fire {
+    HZ_FIRE_NORM_MUL_ADD,
+    HZ_FIRE_LERP3,
+    HZ_FIRE_LERP4,
+    HZ_FIRE_RELU_SQR,
+    HZ_FIRE_COUNT,
+};
+
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
@@ -959,6 +997,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
+    // hazkey: 要素演算の融合のパイプライン
+    vk_pipeline pipeline_norm_mul_add_f32;
+    vk_pipeline pipeline_hz_lerp_f32;
+    vk_pipeline pipeline_hz_relu_sqr_f32;
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
@@ -1112,6 +1154,9 @@ struct vk_device_struct {
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
+    // hazkey: 要素演算の融合の自己検査 (系統ごとに1回だけ実行し、結果は acquire で読む)
+    std::once_flag hz_fusion_once[HZ_FUSION_FAMILY_COUNT];
+    std::atomic<int> hz_fusion_state[HZ_FUSION_FAMILY_COUNT] {};
     bool disable_descriptor_reuse;
     std::atomic<uint64_t> buffer_destroy_count {};
     bool disable_stream_k;
@@ -1423,6 +1468,11 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+
+    // hazkey: 自己検査の一時文脈の印と融合の強制、実行関数の発火の数
+    bool hz_in_selftest {};
+    hz_fusion_force hz_force {HZ_FUSION_FORCE_DEFAULT};
+    uint32_t hz_fired[HZ_FIRE_COUNT] {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
