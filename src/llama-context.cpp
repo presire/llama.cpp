@@ -4741,6 +4741,22 @@ bool llama_cpu_set_tiled_matmul(bool enabled) {
     return true;
 }
 
+bool llama_vulkan_set_keepalive(const char * device, int32_t seconds) {
+    // hazkey: look up the switch of the Vulkan backend without loading backends
+    auto * reg = ggml_backend_reg_by_name("Vulkan");
+    if (!reg) {
+        return false;
+    }
+
+    using set_fn_t = bool (*)(const char *, int32_t);
+    auto * set_fn = (set_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_set_keepalive");
+    if (!set_fn) {
+        return false;
+    }
+
+    return set_fn(device, seconds);
+}
+
 void llama_attach_threadpool(
             llama_context * ctx,
         ggml_threadpool_t   threadpool,

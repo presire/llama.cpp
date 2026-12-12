@@ -263,9 +263,33 @@ void ggml_vk_print_node_list(const ggml_cgraph * cgraph, int start, int end) {
     }
     GGML_LOG_CONT("  total: %d ops, %.2f GFLOP\n", n_ops, total_flops / 1e9);
 }
+// hazkey: GPUのスリープを防ぐ設定 (対象のデバイス名と間隔) の大域状態
+// 終了時に待機中のスレッドが残っていても破棄で止まらないよう、意図的に解放しない
+struct vk_keepalive_state {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::string device;
+    int32_t seconds = 0;
+    // 0 は失敗した世代が無いことを表すため、1 から始める
+    uint64_t generation = 1;
+    bool exiting = false;
+    int pinging = 0;
+    bool env_ignore_logged = false;
+    std::string env_ignored_device;
+    int32_t env_ignored_seconds = 0;
+};
+
+static vk_keepalive_state & ggml_vk_keepalive_state() {
+    static vk_keepalive_state * state = new vk_keepalive_state();
+    return *state;
+}
+
+// hazkey: GPUを起こすスレッドでは、他のスレッドが書き換える計算グラフの診断情報を読まない
+static thread_local bool ggml_vk_in_keepalive_worker = false;
+
 void ggml_vk_print_device_lost_info(const vk_device& device) {
     ggml_vk_print_device_fault_info(device);
-    if (device->serialize_submissions && device->diag_cgraph != nullptr && device->diag_prev_start >= 0) {
+    if (!ggml_vk_in_keepalive_worker && device->serialize_submissions && device->diag_cgraph != nullptr && device->diag_prev_start >= 0) {
         GGML_LOG_ERROR("ggml_vulkan: device lost on %s, likely caused by previous submission (nodes %d to %d):\n",
                 device->name.c_str(), device->diag_prev_start, device->diag_prev_end);
         ggml_vk_print_node_list(device->diag_cgraph, device->diag_prev_start, device->diag_prev_end);
@@ -15576,8 +15600,14 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
 
 void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
+    // hazkey: 待機中のスレッドを起こして終わらせる (自己検査の一時コンテキストはスレッドを持たない)
     if (ctx->keepalive_thread.joinable()) {
-        ctx->keepalive_stop.set_value();
+        vk_keepalive_state & state = ggml_vk_keepalive_state();
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            ctx->keepalive_quit = true;
+        }
+        state.cv.notify_all();
         ctx->keepalive_thread.join();
     }
     // discard any unsubmitted command buffers
@@ -17529,9 +17559,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         compute_ctx = ctx->compute_ctx.lock();
         ggml_vk_ctx_end(compute_ctx);
 
-        ggml_vk_submit(compute_ctx, ctx->device->fence);
-        VK_CHECK(ctx->device->device.waitForFences({ ctx->device->fence }, true, UINT64_MAX), "GGML_VULKAN_PERF waitForFences", ctx->device);
-        ctx->device->device.resetFences({ ctx->device->fence });
+        {
+            // hazkey: device->fence は GPUを起こすスレッドも使うため、device->mutex で保護する
+            std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+            ggml_vk_submit(compute_ctx, ctx->device->fence);
+            VK_CHECK(ctx->device->device.waitForFences({ ctx->device->fence }, true, UINT64_MAX), "GGML_VULKAN_PERF waitForFences", ctx->device);
+            ctx->device->device.resetFences({ ctx->device->fence });
+        }
         ctx->compute_ctx.reset();
 
         // Get the results and pass them to the logger
@@ -18374,26 +18408,150 @@ static void ggml_vk_hz_fusion_selftest_if_needed(ggml_backend_vk_context * ctx, 
     }
 }
 
+// hazkey: GGML_VK_KEEPALIVE は起動時に1回だけ読む
+// 正の値だけを有効とし、1時間を上限にする
+static int32_t ggml_vk_keepalive_env_seconds() {
+    static const int32_t seconds = [] {
+        const char * env = getenv("GGML_VK_KEEPALIVE");
+        if (env == nullptr) {
+            return 0;
+        }
+        char * end = nullptr;
+        const long value = strtol(env, &end, 10);
+        if (end == env || value <= 0) {
+            return 0;
+        }
+        return (int32_t) std::min<long>(value, 3600);
+    }();
+    return seconds;
+}
+
+// hazkey: 環境変数があれば全デバイスでその間隔を使い、無ければ設定で選んだデバイスだけで使う
+static int32_t ggml_vk_keepalive_effective_seconds(const ggml_backend_vk_context * ctx, const vk_keepalive_state & state) {
+    const int32_t env = ggml_vk_keepalive_env_seconds();
+    if (env > 0) {
+        return env;
+    }
+    return ctx->name == state.device ? state.seconds : 0;
+}
+
+// hazkey: 間隔が過ぎるたびに小さなバッファを GPU で埋め、GPUのスリープを防ぐ
+// 設定の変更は世代の更新で知り、無効のときも終了まで待機し続ける
+static void ggml_vk_keepalive_worker(ggml_backend_vk_context * ctx) {
+    ggml_vk_in_keepalive_worker = true;
+    vk_keepalive_state & state = ggml_vk_keepalive_state();
+    std::unique_lock<std::mutex> lock(state.mutex);
+    uint64_t failed_generation = 0;
+    while (!ctx->keepalive_quit) {
+        if (state.exiting) {
+            // 終了処理中は Vulkan に触れず、コンテキストの破棄だけを待つ
+            state.cv.wait(lock, [&] { return ctx->keepalive_quit; });
+            break;
+        }
+        const uint64_t generation = state.generation;
+        const int32_t seconds = generation == failed_generation ? 0 : ggml_vk_keepalive_effective_seconds(ctx, state);
+        auto changed = [&] { return ctx->keepalive_quit || state.exiting || state.generation != generation; };
+        if (seconds <= 0) {
+            state.cv.wait(lock, changed);
+            continue;
+        }
+        if (state.cv.wait_for(lock, std::chrono::seconds(seconds), changed)) {
+            continue;
+        }
+
+        ++state.pinging;
+        lock.unlock();
+        std::string error;
+        try {
+            vk_buffer buf = ggml_vk_create_buffer_check(ctx->device, 4, vk::MemoryPropertyFlagBits::eDeviceLocal);
+            ggml_vk_buffer_memset(buf, 0, 0, 4);
+            ggml_vk_destroy_buffer(buf);
+        } catch (const std::exception & e) {
+            error = e.what();
+        } catch (...) {
+            error = "unknown error";
+        }
+        lock.lock();
+        --state.pinging;
+        state.cv.notify_all();
+        if (!error.empty()) {
+            // 失敗した世代では再試行せず、設定が変わるまで待つ
+            failed_generation = generation;
+            GGML_LOG_WARN("ggml_vulkan: keepalive on %s paused until the setting changes: %s\n", ctx->name.c_str(), error.c_str());
+        }
+    }
+}
+
+// hazkey: 終了時に GPUを起こしている最中のスレッドを待ち、以後は Vulkan に触れさせない
+// 関数内の static で作り、Vulkan のドライバより先に破棄されるようにする
+struct vk_keepalive_exit_guard {
+    ~vk_keepalive_exit_guard() {
+        vk_keepalive_state & state = ggml_vk_keepalive_state();
+        std::unique_lock<std::mutex> lock(state.mutex);
+        state.exiting = true;
+        state.cv.notify_all();
+        state.cv.wait(lock, [&] { return state.pinging == 0; });
+    }
+};
+
+// hazkey: コンテキストごとに待機スレッドを1本起動する
+// 間隔は ggml_backend_vk_set_keepalive で後から変えられる
 static void ggml_vk_start_keepalive(ggml_backend_vk_context * ctx) {
-    const char * env = getenv("GGML_VK_KEEPALIVE");
-    const int s = env ? atoi(env) : 0;
-    if (s <= 0) {
-        return;
+    ggml_vk_keepalive_state();
+    static vk_keepalive_exit_guard exit_guard;
+    (void) exit_guard;
+
+    const int32_t env = ggml_vk_keepalive_env_seconds();
+    if (env > 0) {
+        GGML_LOG_INFO("ggml_vulkan: GGML_VK_KEEPALIVE=%ds on %s\n", env, ctx->device->name.c_str());
     }
 
-    GGML_LOG_INFO("ggml_vulkan: GGML_VK_KEEPALIVE=%ds on %s\n", s, ctx->device->name.c_str());
+    try {
+        ctx->keepalive_thread = std::thread(ggml_vk_keepalive_worker, ctx);
+    } catch (const std::exception & e) {
+        GGML_LOG_WARN("ggml_vulkan: keepalive disabled on %s: %s\n", ctx->name.c_str(), e.what());
+    }
+}
 
-    vk_buffer buf = ggml_vk_create_buffer_check(ctx->device, 4, vk::MemoryPropertyFlagBits::eDeviceLocal);
-    ctx->keepalive_thread = std::thread([buf, stop = ctx->keepalive_stop.get_future(), s]() mutable {
-        while (stop.wait_for(std::chrono::seconds(s)) == std::future_status::timeout) {
-            try {
-                ggml_vk_buffer_memset(buf, 0, 0, 4);
-            } catch (const std::exception & e) {
-                GGML_LOG_WARN("ggml_vulkan: keepalive stopped: %s\n", e.what());
-                return;
-            }
+// hazkey: GPUのスリープを防ぐデバイスと間隔を設定する
+// 0 または空のデバイス名で無効にし、負の値は受け付けない
+// GGML_VK_KEEPALIVE が正の値のときは環境変数を優先し、何も変えずに false を返す
+static bool ggml_backend_vk_set_keepalive(const char * device, int32_t seconds) {
+    if (seconds < 0) {
+        return false;
+    }
+    std::string name = device != nullptr ? device : "";
+    if (name.empty() || seconds == 0) {
+        name.clear();
+        seconds = 0;
+    }
+
+    vk_keepalive_state & state = ggml_vk_keepalive_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const int32_t env = ggml_vk_keepalive_env_seconds();
+    if (env > 0) {
+        if (!state.env_ignore_logged || state.env_ignored_device != name || state.env_ignored_seconds != seconds) {
+            state.env_ignore_logged = true;
+            state.env_ignored_device = name;
+            state.env_ignored_seconds = seconds;
+            GGML_LOG_INFO("ggml_vulkan: GGML_VK_KEEPALIVE=%ds is set, ignoring keepalive setting (%s, %ds)\n",
+                          env, name.empty() ? "off" : name.c_str(), seconds);
         }
-    });
+        return false;
+    }
+    if (state.device == name && state.seconds == seconds) {
+        return true;
+    }
+    state.device = name;
+    state.seconds = seconds;
+    ++state.generation;
+    state.cv.notify_all();
+    if (name.empty()) {
+        GGML_LOG_INFO("ggml_vulkan: keepalive off\n");
+    } else {
+        GGML_LOG_INFO("ggml_vulkan: keepalive %ds on %s\n", seconds, name.c_str());
+    }
+    return true;
 }
 
 ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
@@ -18401,7 +18559,6 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
 
     ggml_backend_vk_context * ctx = new ggml_backend_vk_context;
     ggml_vk_init(ctx, dev_num);
-    ggml_vk_start_keepalive(ctx);
 
     ggml_backend_t vk_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_vk_guid(),
@@ -18413,6 +18570,9 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
     if (!ctx->device->support_async) {
         vk_backend->iface.get_tensor_async = nullptr;
     }
+
+    // hazkey: 確保がすべて成功してからスレッドを起動する
+    ggml_vk_start_keepalive(ctx);
 
     return vk_backend;
 }
@@ -19488,6 +19648,10 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
         return (void *) ggml_backend_vk_fusion_set_enabled;
+    }
+    // hazkey: GPUのスリープを防ぐ設定を実行中に切り替える
+    if (strcmp(name, "ggml_backend_vk_set_keepalive") == 0) {
+        return (void *) ggml_backend_vk_set_keepalive;
     }
     return nullptr;
 }

@@ -1405,7 +1405,9 @@ struct ggml_backend_vk_context {
     vk_device device;
 
     // Workaround for drivers moving VRAM contents off the GPU when idle
-    std::promise<void> keepalive_stop;
+    // hazkey: 設定からの切り替えに使うため、1回しか使えない promise を終了の印へ置き換える
+    // keepalive_quit は vk_keepalive_state の mutex で保護する
+    bool keepalive_quit = false;
     std::thread keepalive_thread;
 
     size_t semaphore_idx, binary_semaphore_idx, event_idx;

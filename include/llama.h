@@ -527,6 +527,12 @@ extern "C" {
     // Returns false when the CPU backend or its switch is unavailable.
     LLAMA_API bool llama_cpu_set_tiled_matmul(bool enabled);
 
+    // hazkey: keep the given Vulkan device (e.g. "Vulkan1") awake by touching it every `seconds` seconds.
+    // A null or empty device, or 0 seconds, turns it off. Negative seconds are rejected.
+    // Returns false when the Vulkan backend or its switch is unavailable, or when the
+    // GGML_VK_KEEPALIVE environment variable is set to a positive value (the environment wins).
+    LLAMA_API bool llama_vulkan_set_keepalive(const char * device, int32_t seconds);
+
     // Optional: an auto threadpool gets created in ggml if not passed explicitly
     LLAMA_API void llama_attach_threadpool(
             struct llama_context * ctx,
