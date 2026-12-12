@@ -18435,13 +18435,31 @@ static int32_t ggml_vk_keepalive_effective_seconds(const ggml_backend_vk_context
     return ctx->name == state.device ? state.seconds : 0;
 }
 
+// hazkey: GPUを叩いている間を pinging で数え、例外でも減算と通知を対にする
+// 生成時にロックを外し、破棄時にロックを取り直す
+struct vk_keepalive_ping_guard {
+    vk_keepalive_state & state;
+    std::unique_lock<std::mutex> & lock;
+    vk_keepalive_ping_guard(vk_keepalive_state & state, std::unique_lock<std::mutex> & lock) : state(state), lock(lock) {
+        ++state.pinging;
+        lock.unlock();
+    }
+    ~vk_keepalive_ping_guard() {
+        lock.lock();
+        --state.pinging;
+        state.cv.notify_all();
+    }
+};
+
 // hazkey: 間隔が過ぎるたびに小さなバッファを GPU で埋め、GPUのスリープを防ぐ
 // 設定の変更は世代の更新で知り、無効のときも終了まで待機し続ける
+// バッファは使い回し、毎回の破棄でディスクリプタの束縛キャッシュを無効にしない
 static void ggml_vk_keepalive_worker(ggml_backend_vk_context * ctx) {
     ggml_vk_in_keepalive_worker = true;
     vk_keepalive_state & state = ggml_vk_keepalive_state();
     std::unique_lock<std::mutex> lock(state.mutex);
     uint64_t failed_generation = 0;
+    vk_buffer buf;
     while (!ctx->keepalive_quit) {
         if (state.exiting) {
             // 終了処理中は Vulkan に触れず、コンテキストの破棄だけを待つ
@@ -18459,27 +18477,40 @@ static void ggml_vk_keepalive_worker(ggml_backend_vk_context * ctx) {
             continue;
         }
 
-        ++state.pinging;
-        lock.unlock();
-        std::string error;
-        try {
-            vk_buffer buf = ggml_vk_create_buffer_check(ctx->device, 4, vk::MemoryPropertyFlagBits::eDeviceLocal);
-            ggml_vk_buffer_memset(buf, 0, 0, 4);
-            ggml_vk_destroy_buffer(buf);
-        } catch (const std::exception & e) {
-            error = e.what();
-        } catch (...) {
-            error = "unknown error";
+        bool failed = false;
+        {
+            vk_keepalive_ping_guard guard(state, lock);
+            try {
+                if (!buf) {
+                    buf = ggml_vk_create_buffer_check(ctx->device, 4, vk::MemoryPropertyFlagBits::eDeviceLocal);
+                }
+                ggml_vk_buffer_memset(buf, 0, 0, 4);
+            } catch (const std::exception & e) {
+                failed = true;
+                GGML_LOG_WARN("ggml_vulkan: keepalive on %s paused until the setting changes: %s\n", ctx->name.c_str(), e.what());
+            } catch (...) {
+                failed = true;
+                GGML_LOG_WARN("ggml_vulkan: keepalive on %s paused until the setting changes: unknown error\n", ctx->name.c_str());
+            }
+            if (failed) {
+                buf.reset();
+            }
         }
-        lock.lock();
-        --state.pinging;
-        state.cv.notify_all();
-        if (!error.empty()) {
+        if (failed) {
             // 失敗した世代では再試行せず、設定が変わるまで待つ
             failed_generation = generation;
-            GGML_LOG_WARN("ggml_vulkan: keepalive on %s paused until the setting changes: %s\n", ctx->name.c_str(), error.c_str());
         }
     }
+    if (!buf) {
+        return;
+    }
+    if (state.exiting) {
+        // 終了処理中はドライバが破棄済みの場合があるため、バッファを解放せずに残す
+        new vk_buffer(std::move(buf));
+        return;
+    }
+    vk_keepalive_ping_guard guard(state, lock);
+    buf.reset();
 }
 
 // hazkey: 終了時に GPUを起こしている最中のスレッドを待ち、以後は Vulkan に触れさせない
