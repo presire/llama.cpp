@@ -515,22 +515,24 @@ extern "C" {
     // TODO: deprecate and make part of llama_backend_init()
     LLAMA_API void llama_numa_init(enum ggml_numa_strategy numa);
 
-    // Create a CPU threadpool for use with llama_attach_threadpool().
-    // The pool has non-spinning idle workers (poll = 0). The caller owns the
-    // returned pool and must detach it from every context before freeing it.
-    // Returns NULL when the CPU backend or its threadpool API is unavailable.
+    // [Hazkey Community Patch]
+    // llama_attach_threadpool()用のCPUスレッドプールをスピン待機なし (poll=0) で作る
+    // 呼び出し側が所有し、解放する前に全コンテキストから切り離す必要がある
+    // CPUバックエンドまたはスレッドプールAPIが使えない場合はNULLを返す
     LLAMA_API ggml_threadpool_t llama_cpu_threadpool_create(int32_t n_threads);
     LLAMA_API void               llama_cpu_threadpool_free  (ggml_threadpool_t threadpool);
 
-    // hazkey: turn the tiled K-quant matmul of the CPU backend on or off (off by default).
-    // Call only while no CPU graph is being computed; switching during a computation is undefined.
-    // Returns false when the CPU backend or its switch is unavailable.
+    // [Hazkey Community Patch]
+    // CPUバックエンドのK-quant向けtiledの行列積を有効/無効にする (既定はOFF)
+    // CPUグラフの計算中でないときにだけ呼ぶ (計算中の切り替えは未定義)
+    // CPUバックエンドまたは切り替え機能が使えない場合はfalseを返す
     LLAMA_API bool llama_cpu_set_tiled_matmul(bool enabled);
 
-    // hazkey: keep the given Vulkan device (e.g. "Vulkan1") awake by touching it every `seconds` seconds.
-    // A null or empty device, or 0 seconds, turns it off. Negative seconds are rejected.
-    // Returns false when the Vulkan backend or its switch is unavailable, or when the
-    // GGML_VK_KEEPALIVE environment variable is set to a positive value (the environment wins).
+    // [Hazkey Community Patch]
+    // 指定したVulkanデバイス ("Vulkan1"など) に指定間隔 (秒) でアクセスしてスリープを防ぐ
+    // null/空文字のデバイスか0秒で無効にし、負の値は拒否する
+    // Vulkanバックエンドや切り替え機能が使えない場合はfalseを返す
+    // 環境変数GGML_VK_KEEPALIVEが正の値の場合もfalseを返す (環境変数を優先)
     LLAMA_API bool llama_vulkan_set_keepalive(const char * device, int32_t seconds);
 
     // Optional: an auto threadpool gets created in ggml if not passed explicitly

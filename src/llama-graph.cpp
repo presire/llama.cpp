@@ -4321,7 +4321,10 @@ ggml_tensor * llm_graph_context::build_rs(
     const bool in_place = inp->rs_in_place && !get_state_rows && !gathered;
 
     // the snapshot mode is fixed per context, so the graph shape is stable
-    const bool from_cache = in_place && !kv_state->get_rs_snapshots(); // hazkey: gathered path unless states already in place (avoids per-state zero-row/real CPY nodes)
+    // [Hazkey Community Patch]
+    // 状態がセルの位置にあり、スナップショットが無効のときだけキャッシュから読む
+    // それ以外は集めた状態を直接読み、状態ごとのCPYノード (0行または実データ) を足さない
+    const bool from_cache = in_place && !kv_state->get_rs_snapshots();
     GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32); // the states are read from the cache, the gather is F32
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first

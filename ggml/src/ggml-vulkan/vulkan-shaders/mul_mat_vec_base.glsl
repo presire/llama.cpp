@@ -100,7 +100,9 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
         (acc) *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(row)]); \
     }
 #else
-// hazkey: the dense mul_mat_vec does not fold the weight scale (the host runs mul_mat_scale instead), keeping the epilogue as before
+// [Hazkey Community Patch]
+// 密なmul_mat_vecでは重みのスケールを畳み込まない (代わりにホストがmul_mat_scaleを実行する)
+// 後処理は変えない
 #define APPLY_WEIGHT_SCALE(acc, row)
 #endif
 

@@ -8,7 +8,8 @@
 extern "C" {
 #endif
 
-// hazkey: turn the tiled matmul on or off at run time, only while no CPU graph is being computed
+// [Hazkey Community Patch]
+// tiledの行列積を実行中に有効/無効にする (CPUグラフの計算中は呼ばない)
 void ggml_tiled_set_matmul_enabled(bool enabled);
 
 // Amount of wdata to reserve for tiled workspaces

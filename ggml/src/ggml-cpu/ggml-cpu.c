@@ -1245,7 +1245,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t blck_0_split = blck_0 / num_rows_per_vec_dot;
 
 #if defined(GGML_VEC_DOT_K_MC)
-    // hazkey: reuse each unpacked Q5_K / Q6_K weight row for up to 4 columns (same tiles and output as below)
+    // [Hazkey Community Patch]
+    // 展開したQ5_K / Q6_Kの重み行を最大4列で使い回す (タイルと出力は下の処理と同じ)
     if (!params->use_ref && num_rows_per_vec_dot == 1 &&
         (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
         ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&

@@ -4236,16 +4236,18 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif
 }
 
-// hazkey: multi-column Q5_K / Q6_K x Q8_K dot products, see ggml_vec_dot_q5_K_q8_K_mc in quants.h
+// [Hazkey Community Patch]
+// 複数列のQ5_K / Q6_K x Q8_Kのドット積 (quants.hのggml_vec_dot_q5_K_q8_K_mcを参照)
 #if defined(GGML_VEC_DOT_K_MC)
 
-// same integer math as the __AVX2__ branch of ggml_vec_dot_q5_K_q8_K / ggml_vec_dot_q6_K_q8_K
+// ggml_vec_dot_q5_K_q8_K / ggml_vec_dot_q6_K_q8_Kの__AVX2__分岐と同じ整数演算
 #define GGML_MC_DOT_AVX2(s16, a, b) _mm256_madd_epi16((s16), _mm256_maddubs_epi16((a), (b)))
 
 #if defined(GGML_VEC_DOT_K_MC_VNNI512)
 
-// 512-bit VNNI: dpbusd sums 4 products in int32. Q5_K / Q6_K values never saturate int16 in maddubs,
-// so after folding the two 256-bit halves the int32 lane sums are equal to the AVX2 path.
+// 512ビットのVNNIのdpbusdは、4つの積をint32で合計する
+// Q5_K / Q6_Kの値はmaddubsのint16で飽和しない
+// そのため、256ビットの上位と下位を足したint32の各レーンの和はAVX2経路と一致する
 #define GGML_MC_FN(t, nc) ggml_##t##_mcz##nc
 #define GGML_MC_Z2(lo, hi) _mm512_inserti64x4(_mm512_castsi256_si512(lo), (hi), 1)
 #define GGML_MC_ZDOT(sz, a, b) _mm512_mullo_epi32((sz), _mm512_dpbusd_epi32(_mm512_setzero_si512(), (a), (b)))
@@ -4356,7 +4358,7 @@ GGML_Q6K_MCZ(4)
 
 #else
 
-// AVX2: unpack weights and scales once, then do the same per-column math as the single-column kernel
+// AVX2では重みとスケールを1回だけ展開し、後は1列のカーネルと同じ列ごとの演算を行う
 #define GGML_MC_FN(t, nc) ggml_##t##_mc##nc
 
 #define GGML_Q5K_MC(NC) \

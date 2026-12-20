@@ -2917,9 +2917,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
     }
     GGML_ASSERT(id_to_token.size() == token_to_id.size());
 
-    // hazkey: SPM vocabularies trained on literal spaces (e.g. jinen-v2) have a normal " " token
-    // and no normal token containing U+2581, so escaping ' ' to U+2581 could only produce byte
-    // fallback tokens that differ from the original tokenizer. Keep spaces literal for them.
+    // [Hazkey Community Patch]
+    // リテラルの空白で学習したSPM語彙 (jinen-v2など) では空白をそのまま扱う
+    // 対象は、通常トークンに" "があり、U+2581を含む通常トークンが無い語彙
+    // この語彙で' 'をU+2581へエスケープすると、元のトークナイザと異なるバイトフォールバックのトークンになる
     if (type == LLAMA_VOCAB_TYPE_SPM) {
         bool has_literal_space  = false;
         bool has_escaped_space  = false;
@@ -3879,7 +3880,8 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 
                 const bool prepend_first = metaspace_prepend_scheme == LLAMA_METASPACE_PREPEND_SCHEME_FIRST;
                 bool prepend_space = add_space_prefix;
-                // hazkey: vocabularies that keep spaces literal (see load()) get a literal prefix space
+                // [Hazkey Community Patch]
+                // 空白をそのまま扱う語彙では先頭の空白もリテラルにする (load()を参照)
                 const std::string space_prefix = escape_whitespaces ? escaped_space : " ";
 
                 if (add_special && add_bos) {

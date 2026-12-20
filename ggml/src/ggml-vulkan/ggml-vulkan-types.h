@@ -604,14 +604,16 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { G
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
 
-// hazkey: 要素演算の融合のパターン
-// LayerNorm と RWKV7 のトークンシフト (lerp) と relu² を1回のディスパッチにまとめる
+// [Hazkey Community Patch]
+// 要素演算の融合のパターン
+// LayerNormとRWKV7のトークンシフト (lerp) とrelu²を1回のディスパッチにまとめる
 static constexpr std::initializer_list<ggml_op> norm_mul_add_pattern        { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD };
 static constexpr std::initializer_list<ggml_op> hz_lerp3_pattern            { GGML_OP_SUB, GGML_OP_MUL, GGML_OP_ADD };
 static constexpr std::initializer_list<ggml_op> hz_lerp4_pattern            { GGML_OP_SUB, GGML_OP_REPEAT, GGML_OP_MUL, GGML_OP_ADD };
 static constexpr std::initializer_list<ggml_op> hz_relu_sqr_pattern         { GGML_OP_UNARY, GGML_OP_SQR };
 
-/// hazkey: 自己検査の単位となる融合の系統
+// [Hazkey Community Patch]
+/// 自己検査の単位となる融合の系統
 enum hz_fusion_family {
     HZ_FUSION_NORM_MUL_ADD,
     HZ_FUSION_LERP,
@@ -619,21 +621,24 @@ enum hz_fusion_family {
     HZ_FUSION_FAMILY_COUNT,
 };
 
-/// hazkey: 系統ごとの自己検査の結果
+// [Hazkey Community Patch]
+/// 系統ごとの自己検査の結果
 enum hz_fusion_status : int {
     HZ_FUSION_UNTESTED,
     HZ_FUSION_PASSED,
     HZ_FUSION_FAILED,
 };
 
-/// hazkey: 自己検査の一時文脈で使う融合の強制
+// [Hazkey Community Patch]
+/// 自己検査の一時コンテキストで使う融合の強制
 enum hz_fusion_force {
     HZ_FUSION_FORCE_DEFAULT,
     HZ_FUSION_FORCE_ON,
     HZ_FUSION_FORCE_OFF,
 };
 
-/// hazkey: 実行関数が数える融合の発火の種類
+// [Hazkey Community Patch]
+/// 実行関数が数える融合の実行種別
 enum hz_fusion_fire {
     HZ_FIRE_NORM_MUL_ADD,
     HZ_FIRE_LERP3,
@@ -997,7 +1002,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
-    // hazkey: 要素演算の融合のパイプライン
+    // [Hazkey Community Patch]
+    // 要素演算の融合のパイプライン
     vk_pipeline pipeline_norm_mul_add_f32;
     vk_pipeline pipeline_hz_lerp_f32;
     vk_pipeline pipeline_hz_relu_sqr_f32;
@@ -1154,7 +1160,8 @@ struct vk_device_struct {
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
-    // hazkey: 要素演算の融合の自己検査 (系統ごとに1回だけ実行し、結果は acquire で読む)
+    // [Hazkey Community Patch]
+    // 要素演算の融合の自己検査 (系統ごとに1回だけ実行し、結果はacquireで読む)
     std::once_flag hz_fusion_once[HZ_FUSION_FAMILY_COUNT];
     std::atomic<int> hz_fusion_state[HZ_FUSION_FAMILY_COUNT] {};
     bool disable_descriptor_reuse;
@@ -1405,8 +1412,9 @@ struct ggml_backend_vk_context {
     vk_device device;
 
     // Workaround for drivers moving VRAM contents off the GPU when idle
-    // hazkey: 設定からの切り替えに使うため、1回しか使えない promise を終了の印へ置き換える
-    // keepalive_quit は vk_keepalive_state の mutex で保護する
+    // [Hazkey Community Patch]
+    // 設定からの切り替えに使うため、1回しか使えないpromiseを終了の印へ置き換える
+    // keepalive_quitはvk_keepalive_stateのmutexで保護する
     bool keepalive_quit = false;
     std::thread keepalive_thread;
 
@@ -1471,7 +1479,8 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
-    // hazkey: 自己検査の一時文脈の印と融合の強制、実行関数の発火の数
+    // [Hazkey Community Patch]
+    // 自己検査の一時コンテキスト中かどうかの印、融合の強制、実行関数が数える融合の実行回数
     bool hz_in_selftest {};
     hz_fusion_force hz_force {HZ_FUSION_FORCE_DEFAULT};
     uint32_t hz_fired[HZ_FIRE_COUNT] {};

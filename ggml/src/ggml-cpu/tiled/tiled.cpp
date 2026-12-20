@@ -571,9 +571,11 @@ static void tiled_unpack_src1_q8_K(const block_q8_K * const * rows, int n_rows, 
 }
 
 // GGML_CPU_TILED_MM: master switch, on by default. If off, we fast return false and normal vec_dot mul_mat resumes
-// hazkey: off by default, the tiled path was slower than the multi-column GEMV for typing-sized batches
-// hazkey: -1 = not decided yet, then GGML_CPU_TILED_MM decides; ggml_tiled_set_matmul_enabled() overrides it at run time
-// hazkey: switch only while no CPU graph is being computed, every worker and the graph plan read this flag
+// [Hazkey Community Patch]
+// 既定はOFF (打鍵ごとの小さなバッチでは、tiledの行列積が複数列のGEMVより遅かったため)
+// -1は未決定で、最初に参照したときにGGML_CPU_TILED_MMで決める
+// 実行中はggml_tiled_set_matmul_enabled()で上書きできる
+// 全ワーカーとグラフの計画がこのフラグを読むため、CPUグラフの計算中でないときだけ切り替える
 static std::atomic<int> ggml_tiled_matmul_state{-1};
 
 static bool ggml_tiled_matmul_enabled(void) {
@@ -581,7 +583,8 @@ static bool ggml_tiled_matmul_enabled(void) {
     if (state < 0) {
         const char * env = getenv("GGML_CPU_TILED_MM");
         int from_env = (env != NULL && atoi(env) != 0) ? 1 : 0;
-        // keep a value the setter wrote first
+        // [Hazkey Community Patch]
+        // 先にセッターが書いた値があれば、環境変数よりそちらを優先する
         ggml_tiled_matmul_state.compare_exchange_strong(state, from_env, std::memory_order_relaxed);
         state = ggml_tiled_matmul_state.load(std::memory_order_relaxed);
     }
@@ -1211,8 +1214,10 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
     }
 }
 
-// hazkey: the AVX2 kernel starts at 32 rows, it was up to 40% slower than the multi-column GEMV at 17-26 rows with 8 threads
-// hazkey: the AVX512 VNNI and AVX-only kernels start at 16 rows, 8-13 rows were up to 63% slower on zen4
+// [Hazkey Community Patch]
+// tiledの行列積を使う入力の行数 (トークン数) の下限
+// AVX2のカーネルは32行 (8スレッドの17〜26行では、複数列のGEMVより最大40%遅かったため)
+// AVX512 VNNIとAVXだけのカーネルは16行 (Zen 4の8スレッドの8行では、複数列のGEMVより34%遅かったため)
 #if defined(__AVX2__) && !(defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__))
 #define GGML_TILED_MIN_ROWS 32
 #else

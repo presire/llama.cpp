@@ -342,8 +342,8 @@ using compile_count_guard = std::unique_ptr<uint32_t, decltype(&decrement_compil
 compile_count_guard acquire_compile_slot() {
     // wait until fewer than N compiles are in progress.
     // 16 is an arbitrary limit, the goal is to avoid "failed to create pipe" errors.
-    // The limit can be overridden via the GGML_VULKAN_SHADER_MAX_PARALLEL env var,
-    // which is useful in resource-constrained environments (e.g. CI containers).
+    // [Hazkey Community Patch]
+    // 環境変数GGML_VULKAN_SHADER_MAX_PARALLELで上限を上書きする (CIコンテナなど資源の限られた環境向け)
     static const uint32_t N = []() -> uint32_t {
         const char * env = std::getenv("GGML_VULKAN_SHADER_MAX_PARALLEL");
         if (env && env[0] != '\0') {
@@ -898,7 +898,8 @@ void process_shaders() {
 
     // Norms
     string_to_spv("norm_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
-    // hazkey: 要素演算の融合のシェーダ
+    // [Hazkey Community Patch]
+    // 要素演算の融合
     string_to_spv("norm_mul_add_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"NORM_MUL_ADD_FUSION", "1"}}));
     string_to_spv("hz_lerp_f32", "hz_fused.comp", {{"HZ_LERP", "1"}});
     string_to_spv("hz_relu_sqr_f32", "hz_fused.comp", {{"HZ_RELU_SQR", "1"}});

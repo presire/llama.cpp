@@ -104,8 +104,9 @@ void ggml_vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
-// hazkey: multi-column GEMV for Q5_K / Q6_K. Unpack one weight row once and use it for 2..4 columns.
-// Each column result is bit-identical to ggml_vec_dot_q5_K_q8_K / ggml_vec_dot_q6_K_q8_K.
+// [Hazkey Community Patch]
+// Q5_K / Q6_K向けの複数列のGEMV (重み行を1回だけ展開し2〜4列に使う)
+// 各列の結果はggml_vec_dot_q5_K_q8_K / ggml_vec_dot_q6_K_q8_Kとビット単位で一致する
 #if defined(__AVX2__)
 #define GGML_VEC_DOT_K_MC 1
 #if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)

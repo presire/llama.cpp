@@ -4742,7 +4742,8 @@ bool llama_cpu_set_tiled_matmul(bool enabled) {
 }
 
 bool llama_vulkan_set_keepalive(const char * device, int32_t seconds) {
-    // hazkey: look up the switch of the Vulkan backend without loading backends
+    // [Hazkey Community Patch]
+    // バックエンドを読み込まずにVulkanバックエンドの切り替え機能を探す
     auto * reg = ggml_backend_reg_by_name("Vulkan");
     if (!reg) {
         return false;
