@@ -382,17 +382,453 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
     return range;
 }
 
+// [Hazkey Community Patch]
+/**
+ * @brief 完了済み投入番号をatomic maxで単調に進める
+ * @param hp 対象の計測状態
+ * @param completed_seq 当該計算キューのfenceで完了が確認された最大の投入番号
+ */
+static void ggml_vk_hz_perf_advance_completed_seq(ggml_vk_hz_perf_state & hp, uint64_t completed_seq) {
+    uint64_t cur = hp.completed_seq.load(std::memory_order_relaxed);
+    while (completed_seq > cur &&
+           !hp.completed_seq.compare_exchange_weak(cur, completed_seq, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+// [Hazkey Community Patch]
+std::vector<std::pair<ggml_backend_vk_context *, uint64_t>> ggml_vk_hz_perf_snapshot_device_compute(const vk_device & device) {
+    std::vector<std::pair<ggml_backend_vk_context *, uint64_t>> snapshot;
+    snapshot.reserve(device->hz_perf_ctxs.size());
+    for (ggml_backend_vk_context * ctx : device->hz_perf_ctxs) {
+        const uint64_t seq = ctx->hz_perf.submitted_seq.load(std::memory_order_acquire);
+        if (seq > 0) {
+            snapshot.emplace_back(ctx, seq);
+        }
+    }
+    return snapshot;
+}
+
+// [Hazkey Community Patch]
+void ggml_vk_hz_perf_complete_device_compute(const std::vector<std::pair<ggml_backend_vk_context *, uint64_t>> & snapshot) {
+    for (const auto & entry : snapshot) {
+        ggml_vk_hz_perf_advance_completed_seq(entry.first->hz_perf, entry.second);
+    }
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief 開始処理済みコマンドバッファの識別を消去する
+ * @param hp 対象の計測状態
+ */
+static void ggml_vk_hz_perf_clear_last_begin(ggml_vk_hz_perf_state & hp) {
+    hp.last_begin_cb = nullptr;
+    hp.last_begin_use_counter = 0;
+    hp.last_begin_gen = 0;
+    hp.last_begin_has_op = false;
+    hp.last_begin_pending_missing = false;
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief コマンドバッファの最初の演算記録の直前に開始タイムスタンプを記録する
+ *
+ * 無効時・自己検査中は即座に復帰し、Vulkanの呼び出しを追加しない
+ * hostQueryResetが無い場合はFREEスロットを選び、同じコマンドバッファでresetQueryPoolを記録してから書き込む
+ * 空コマンドバッファで欠測を数えないよう、非対応・枯渇の欠測はggml_vk_hz_perf_mark_opまで保留する
+ * @param ctx Vulkanバックエンドコンテキスト
+ * @param compute_ctx 対象の計算コンテキスト
+ */
+static void ggml_vk_hz_perf_begin(ggml_backend_vk_context * ctx, const vk_context & compute_ctx) {
+    ggml_vk_hz_perf_state & hp = ctx->hz_perf;
+    if (!hp.enabled || ctx->hz_in_selftest) {
+        return;
+    }
+    if (!compute_ctx || !compute_ctx->s || !compute_ctx->s->buffer) {
+        return;
+    }
+    vk_command_buffer * cb = compute_ctx->s->buffer;
+    const uint64_t uc = cb->use_counter;
+    // 開いたコマンドバッファがある間の無効化→再有効化では同じcb/ucに対して2つ目のスロットを作らない
+    if (hp.last_begin_cb == cb && hp.last_begin_use_counter == uc) {
+        return;
+    }
+    hp.last_begin_cb = cb;
+    hp.last_begin_use_counter = uc;
+    hp.last_begin_gen = hp.generation;
+    hp.last_begin_has_op = false;
+    hp.last_begin_pending_missing = false;
+
+    if (!hp.gpu_supported || !hp.slots) {
+        // 非対応のバックエンドでは、実際の演算を記録した時点で欠測として数える
+        hp.last_begin_pending_missing = true;
+        return;
+    }
+
+    auto & slots = *hp.slots;
+    uint32_t chosen = HZ_PERF_MAX_SLOTS;
+    bool chosen_from_free = false;
+    for (uint32_t off = 0; off < HZ_PERF_MAX_SLOTS; ++off) {
+        const uint32_t idx = (hp.next_slot_hint + off) % HZ_PERF_MAX_SLOTS;
+        if (slots[idx].state == HZ_PERF_SLOT_READY) {
+            chosen = idx;
+            break;
+        }
+    }
+    if (chosen == HZ_PERF_MAX_SLOTS && hp.free_count > 0) {
+        // hostQueryResetが無い時でも最初の区間を計測できるよう、FREEスロットを同一コマンドバッファでリセットして使用する
+        for (uint32_t off = 0; off < HZ_PERF_MAX_SLOTS; ++off) {
+            const uint32_t idx = (hp.next_slot_hint + off) % HZ_PERF_MAX_SLOTS;
+            if (slots[idx].state == HZ_PERF_SLOT_FREE) {
+                chosen = idx;
+                chosen_from_free = true;
+                break;
+            }
+        }
+    }
+    if (chosen < HZ_PERF_MAX_SLOTS) {
+        hz_perf_slot & slot = slots[chosen];
+        if (chosen_from_free) {
+            cb->buf.resetQueryPool(hp.query_pool, chosen * 2, 2);
+            hp.free_count--;
+        }
+        slot.state = HZ_PERF_SLOT_RECORDED;
+        slot.generation = hp.generation;
+        slot.submit_seq = 0;
+        slot.cmd_buf = cb;
+        slot.cmd_buf_use_counter = uc;
+        slot.has_op = false;
+        slot.retired = false;
+        hp.active_count++;
+        hp.next_slot_hint = (chosen + 1) % HZ_PERF_MAX_SLOTS;
+        cb->buf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, hp.query_pool, chosen * 2);
+    } else {
+        // 枯渇時は追加の待機をせず、実際の演算を記録した時点で欠測にする
+        hp.last_begin_pending_missing = true;
+    }
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief コマンドバッファに実際の演算 (シェーダー以外の演算を含む) が記録されたことを確定する
+ * @param ctx Vulkanバックエンドコンテキスト
+ * @param compute_ctx 対象の計算コンテキスト
+ */
+static void ggml_vk_hz_perf_mark_op(ggml_backend_vk_context * ctx, const vk_context & compute_ctx) {
+    ggml_vk_hz_perf_state & hp = ctx->hz_perf;
+    if (!hp.enabled || ctx->hz_in_selftest) {
+        return;
+    }
+    if (!compute_ctx || !compute_ctx->s || !compute_ctx->s->buffer) {
+        return;
+    }
+    vk_command_buffer * cb = compute_ctx->s->buffer;
+    const uint64_t uc = cb->use_counter;
+    if (hp.last_begin_cb != cb || hp.last_begin_use_counter != uc || hp.last_begin_gen != hp.generation) {
+        return;
+    }
+    if (hp.last_begin_has_op) {
+        return;
+    }
+    hp.last_begin_has_op = true;
+    if (hp.last_begin_pending_missing) {
+        hp.gpu_spans_missing++;
+        hp.last_begin_pending_missing = false;
+        return;
+    }
+    if (!hp.slots || hp.active_count == 0) {
+        return;
+    }
+    auto & slots = *hp.slots;
+    for (uint32_t i = 0; i < HZ_PERF_MAX_SLOTS; ++i) {
+        hz_perf_slot & slot = slots[i];
+        if (slot.state == HZ_PERF_SLOT_RECORDED && !slot.retired && slot.generation == hp.generation &&
+            slot.cmd_buf == cb && slot.cmd_buf_use_counter == uc) {
+            slot.has_op = true;
+            break;
+        }
+    }
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief コマンドバッファを閉じる直前に終端タイムスタンプを記録する
+ *
+ * 現世代かつ未退役のスロットのみにタイムスタンプを記録する
+ * 演算が1つも記録されなかったスロットや旧世代の退役済みスロットは、計測済みにも欠測にも数えずに閉じる
+ * @param ctx Vulkanバックエンドコンテキスト
+ * @param compute_ctx 対象の計算コンテキスト
+ */
+static void ggml_vk_hz_perf_end(ggml_backend_vk_context * ctx, const vk_context & compute_ctx) {
+    ggml_vk_hz_perf_state & hp = ctx->hz_perf;
+    if (ctx->hz_in_selftest || (hp.last_begin_cb == nullptr && hp.active_count == 0)) {
+        return;
+    }
+    if (!compute_ctx || !compute_ctx->s || !compute_ctx->s->buffer) {
+        return;
+    }
+    vk_command_buffer * cb = compute_ctx->s->buffer;
+    const uint64_t uc = cb->use_counter;
+    if (hp.slots && hp.active_count > 0) {
+        auto & slots = *hp.slots;
+        bool matched_current = false;
+        if (hp.enabled && hp.gpu_supported) {
+            for (uint32_t i = 0; i < HZ_PERF_MAX_SLOTS; ++i) {
+                hz_perf_slot & slot = slots[i];
+                if (slot.state == HZ_PERF_SLOT_RECORDED && !slot.retired && slot.generation == hp.generation &&
+                    slot.cmd_buf == cb && slot.cmd_buf_use_counter == uc) {
+                    if (slot.has_op) {
+                        cb->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, hp.query_pool, i * 2 + 1);
+                    } else {
+                        // 演算が1つも記録されなかったコマンドバッファは計測済みにも欠測にも数えず完了後に解放する
+                        slot.retired = true;
+                    }
+                    slot.state = HZ_PERF_SLOT_ENDED;
+                    matched_current = true;
+                    break;
+                }
+            }
+        }
+        if (!matched_current) {
+            // 無効化や再有効化で退役済みのRECORDEDスロットがあれば、投入後の誤欠測を避けるためENDEDへ送る
+            for (uint32_t i = 0; i < HZ_PERF_MAX_SLOTS; ++i) {
+                hz_perf_slot & slot = slots[i];
+                if (slot.state == HZ_PERF_SLOT_RECORDED && slot.cmd_buf == cb && slot.cmd_buf_use_counter == uc) {
+                    slot.retired = true;
+                    slot.state = HZ_PERF_SLOT_ENDED;
+                }
+            }
+        }
+    }
+    if (hp.last_begin_cb == cb && hp.last_begin_use_counter == uc) {
+        ggml_vk_hz_perf_clear_last_begin(hp);
+    }
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief 計算キューへの投入直前にスロットへ投入番号を割り当てる
+ *
+ * ggml_vk_submitがsubctx->seqsを消去する前に呼び出し、ggml_vk_submit復帰直後に
+ * 戻り値をggml_vk_hz_perf_mark_submittedへ渡す
+ * @param ctx Vulkanバックエンドコンテキスト
+ * @param subctx 投入対象のコンテキスト
+ * @return 割り当てた投入番号 (未割当なら0)
+ */
+static uint64_t ggml_vk_hz_perf_on_submit(ggml_backend_vk_context * ctx, const vk_context & subctx) {
+    ggml_vk_hz_perf_state & hp = ctx->hz_perf;
+    if (ctx->hz_in_selftest || !hp.slots || hp.active_count == 0 || !subctx || subctx->seqs.empty()) {
+        return 0;
+    }
+    auto & slots = *hp.slots;
+    const uint64_t seq = ++hp.submit_seq;
+    for (const auto & sequence : subctx->seqs) {
+        for (const auto & submission : sequence) {
+            vk_command_buffer * cb = submission.buffer;
+            if (!cb) {
+                continue;
+            }
+            const uint64_t uc = cb->use_counter;
+            for (uint32_t i = 0; i < HZ_PERF_MAX_SLOTS; ++i) {
+                hz_perf_slot & slot = slots[i];
+                if (slot.cmd_buf != cb || slot.cmd_buf_use_counter != uc) {
+                    continue;
+                }
+                if (slot.state == HZ_PERF_SLOT_ENDED) {
+                    slot.state = HZ_PERF_SLOT_SUBMITTED;
+                    slot.submit_seq = seq;
+                } else if (slot.state == HZ_PERF_SLOT_RECORDED) {
+                    // 終端が記録されずに投入された場合の安全弁として欠測扱いで退役させる
+                    if (hp.enabled && slot.has_op && !slot.retired && slot.generation == hp.generation) {
+                        hp.gpu_spans_missing++;
+                    }
+                    slot.retired = true;
+                    slot.state = HZ_PERF_SLOT_SUBMITTED;
+                    slot.submit_seq = seq;
+                }
+            }
+        }
+    }
+    return seq;
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief ggml_vk_submit復帰後に計算キューへ投入済みとなった番号を公開する
+ * @param ctx Vulkanバックエンドコンテキスト
+ * @param seq ggml_vk_hz_perf_on_submitが返した投入番号
+ */
+static void ggml_vk_hz_perf_mark_submitted(ggml_backend_vk_context * ctx, uint64_t seq) {
+    if (seq == 0) {
+        return;
+    }
+    ctx->hz_perf.submitted_seq.store(seq, std::memory_order_release);
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief completed_seqまでの投入済みスロットを読み取り退役させる
+ *
+ * almost_ready_fenceでは呼び出さず、必ずWAIT_BIT無しで読み取る
+ * @param ctx Vulkanバックエンドコンテキスト
+ */
+static void ggml_vk_hz_perf_drain_completed(ggml_backend_vk_context * ctx) {
+    ggml_vk_hz_perf_state & hp = ctx->hz_perf;
+    if (ctx->hz_in_selftest || !hp.slots || hp.active_count == 0) {
+        return;
+    }
+    const uint64_t completed_seq = hp.completed_seq.load(std::memory_order_acquire);
+    if (completed_seq == 0) {
+        return;
+    }
+    auto & slots = *hp.slots;
+    for (uint32_t i = 0; i < HZ_PERF_MAX_SLOTS; ++i) {
+        hz_perf_slot & slot = slots[i];
+        if (slot.state == HZ_PERF_SLOT_SUBMITTED && slot.submit_seq <= completed_seq) {
+            if (hp.enabled && hp.gpu_supported && slot.has_op && !slot.retired && slot.generation == hp.generation) {
+                uint64_t ts[2] = {};
+                try {
+                    const vk::Result res = ctx->device->device.getQueryPoolResults(
+                        hp.query_pool, i * 2, 2, sizeof(ts), ts, sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+                    if (res == vk::Result::eSuccess) {
+                        const uint64_t delta = (ts[1] - ts[0]) & hp.timestamp_mask;
+                        hp.gpu_span_ns += (uint64_t) ((double) delta * (double) hp.timestamp_period);
+                        hp.gpu_spans_measured++;
+                    } else {
+                        hp.gpu_spans_missing++;
+                    }
+                } catch (const std::exception &) {
+                    hp.gpu_spans_missing++;
+                }
+            }
+            slot.state = HZ_PERF_SLOT_FREE;
+            slot.generation = 0;
+            slot.submit_seq = 0;
+            slot.cmd_buf = nullptr;
+            slot.cmd_buf_use_counter = 0;
+            slot.has_op = false;
+            slot.retired = false;
+            hp.active_count--;
+            hp.free_count++;
+        }
+    }
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief 完了フェンス待機後にcompleted_seqを更新し、完了済みスロットを回収する
+ *
+ * almost_ready_fenceでは呼び出さず、必ずWAIT_BIT無しで読み取る
+ * @param ctx Vulkanバックエンドコンテキスト
+ * @param completed_seq 当該フェンスが覆う最大の投入番号 (0の場合は既知のcompleted_seqのみ回収する)
+ */
+static void ggml_vk_hz_perf_on_fence_complete(ggml_backend_vk_context * ctx, uint64_t completed_seq) {
+    if (ctx->hz_in_selftest) {
+        return;
+    }
+    if (completed_seq > 0) {
+        ggml_vk_hz_perf_advance_completed_seq(ctx->hz_perf, completed_seq);
+    }
+    ggml_vk_hz_perf_drain_completed(ctx);
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief 未投入のスロットを破棄または退役待ちへ移す
+ * @param ctx Vulkanバックエンドコンテキスト
+ * @param force_free trueなら開始識別も消して未投入スロットを即座にFREEへ戻す (cleanup / コマンドバッファ不在時用)
+ */
+static void ggml_vk_hz_perf_discard_unsubmitted(ggml_backend_vk_context * ctx, bool force_free) {
+    ggml_vk_hz_perf_state & hp = ctx->hz_perf;
+    if (force_free) {
+        ggml_vk_hz_perf_clear_last_begin(hp);
+    } else {
+        // 開いたコマンドバッファのcb/ucは閉じるまで保持し、旧世代の保留欠測のみ捨てる
+        hp.last_begin_pending_missing = false;
+    }
+    if (!hp.slots || hp.active_count == 0) {
+        return;
+    }
+    auto & slots = *hp.slots;
+    for (uint32_t i = 0; i < HZ_PERF_MAX_SLOTS; ++i) {
+        hz_perf_slot & slot = slots[i];
+        if (slot.state == HZ_PERF_SLOT_RECORDED || slot.state == HZ_PERF_SLOT_ENDED) {
+            if (force_free) {
+                slot.state = HZ_PERF_SLOT_FREE;
+                slot.generation = 0;
+                slot.submit_seq = 0;
+                slot.cmd_buf = nullptr;
+                slot.cmd_buf_use_counter = 0;
+                slot.has_op = false;
+                slot.retired = false;
+                hp.active_count--;
+                hp.free_count++;
+            } else {
+                // 未投入のコマンドバッファが後から投入されても再利用と競合しないよう退役待ちにする
+                slot.retired = true;
+            }
+        }
+    }
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief 診断用クエリプールを破棄し登録解除して状態を初期化する
+ * @param ctx Vulkanバックエンドコンテキスト
+ */
+static void ggml_vk_hz_perf_destroy(ggml_backend_vk_context * ctx) {
+    ggml_vk_hz_perf_state & hp = ctx->hz_perf;
+    if (hp.registered && ctx->device) {
+        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+        auto & list = ctx->device->hz_perf_ctxs;
+        list.erase(std::remove(list.begin(), list.end(), ctx), list.end());
+        hp.registered = false;
+    }
+    if (hp.enabled) {
+        hp.enabled = false;
+        ggml_vk_hz_perf_enabled_count.fetch_sub(1, std::memory_order_relaxed);
+    }
+    if (hp.query_pool) {
+        ctx->device->device.destroyQueryPool(hp.query_pool);
+        hp.query_pool = nullptr;
+    }
+    hp.slots.reset();
+    hp.pool_attempted = false;
+    hp.gpu_supported = false;
+    hp.timestamp_valid_bits = 0;
+    hp.timestamp_mask = 0;
+    hp.timestamp_period = 0.0f;
+    hp.generation = 0;
+    hp.submit_seq = 0;
+    hp.submitted_seq.store(0, std::memory_order_relaxed);
+    hp.completed_seq.store(0, std::memory_order_relaxed);
+    hp.gpu_span_ns = 0;
+    hp.gpu_spans_measured = 0;
+    hp.gpu_spans_missing = 0;
+    ggml_vk_hz_perf_clear_last_begin(hp);
+    hp.next_slot_hint = 0;
+    hp.free_count = 0;
+    hp.active_count = 0;
+}
+
 void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
     // during this wait.
     if (ctx->almost_ready_fence_pending) {
-        VK_CHECK(ctx->device->device.waitForFences({ ctx->almost_ready_fence }, true, UINT64_MAX), "almost_ready_fence", ctx->device);
+        {
+            // [Hazkey Community Patch]
+            // 途中のフェンスの待機のみを計時する (resetFencesは除く)
+            ggml_vk_hz_wait_scope wait_scope;
+            VK_CHECK(ctx->device->device.waitForFences({ ctx->almost_ready_fence }, true, UINT64_MAX), "almost_ready_fence", ctx->device);
+        }
         ctx->device->device.resetFences({ ctx->almost_ready_fence });
         ctx->almost_ready_fence_pending = false;
     }
 
     // Spin (w/pause) waiting for the graph to finish executing.
     vk::Result result;
+    // [Hazkey Community Patch]
+    // 最終のフェンスのポーリングのみを計時する (resetFencesは除く)
+    ggml_vk_hz_wait_scope poll_wait_scope;
     for (;;) {
         try {
             result = ctx->device->device.getFenceStatus(ctx->fence);
@@ -421,6 +857,7 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
             YIELD();
         }
     }
+    poll_wait_scope.finish();
     ctx->device->device.resetFences({ ctx->fence });
 }
 
@@ -5647,6 +6084,9 @@ vk_device ggml_vk_get_device(size_t idx) {
         // Disable BDA on MoltenVK due to https://github.com/KhronosGroup/MoltenVK/issues/2876
         device->buffer_device_address = vk12_features.bufferDeviceAddress && device->driver_id != vk::DriverId::eMoltenvk;
         device->vulkan_memory_model = vk12_features.vulkanMemoryModel;
+        // [Hazkey Community Patch]
+        // 診断用クエリプールの初回リセットで使用する
+        device->host_query_reset = vk12_features.hostQueryReset;
         device->shader_clock = shader_clock_support && shader_clock_features.shaderDeviceClock;
 
         if (device->subgroup_size_control) {
@@ -14886,14 +15326,22 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
 #endif
 
     if (subctx) {
+        // [Hazkey Community Patch]
+        // バッファ再確保でコマンドバッファを閉じる前に終端タイムスタンプを記録する
+        ggml_vk_hz_perf_end(ctx, subctx);
         // Submit and wait for any pending work before reallocating the buffers
         ggml_vk_ctx_end(subctx);
+        const uint64_t hz_submit_seq = ggml_vk_hz_perf_on_submit(ctx, subctx);
         ggml_vk_submit(subctx, {});
+        ggml_vk_hz_perf_mark_submitted(ctx, hz_submit_seq);
         ctx->submit_pending = true;
         ggml_vk_synchronize(ctx);
         GGML_ASSERT(ctx->compute_ctx.expired());
         ggml_vk_ctx_begin(ctx->device, subctx);
         ctx->compute_ctx = subctx;
+        // [Hazkey Community Patch]
+        // 再開始したコマンドバッファに開始タイムスタンプを記録する (空のまま閉じた場合は数えない)
+        ggml_vk_hz_perf_begin(ctx, subctx);
     }
 
     if (ctx->prealloc_x == nullptr || (ctx->prealloc_size_x > 0 && ctx->prealloc_x->size < ctx->prealloc_size_x)) {
@@ -15077,6 +15525,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     // closed explicitly below, and by the destructor on the early returns
     ggml_vk_debug_label dbg(compute_ctx, cgraph, node_idx, ctx->num_additional_fused_ops);
+
+    // [Hazkey Community Patch]
+    // 最初の演算の記録の直前に開始タイムスタンプを記録する
+    ggml_vk_hz_perf_begin(ctx, compute_ctx);
 
     switch (node->op) {
     case GGML_OP_REPEAT:
@@ -15512,6 +15964,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         return false;
     }
 
+    // [Hazkey Community Patch]
+    // 実際の演算 (シェーダー以外を含む) が記録されたことを確定する
+    ggml_vk_hz_perf_mark_op(ctx, compute_ctx);
+
     // the submit path below can end the command buffer, so close the region first
     dbg.close();
 
@@ -15524,6 +15980,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 #endif
 
     if (submit || last_node) {
+        // [Hazkey Community Patch]
+        // グラフ終端または分割点でコマンドバッファを閉じる前に終端タイムスタンプを記録する
+        ggml_vk_hz_perf_end(ctx, compute_ctx);
         ggml_vk_ctx_end(compute_ctx);
 
         // TODO probably it'd be better to pass a exit_node flag to ggml_vk_compute_forward
@@ -15564,6 +16023,9 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
             memset(mset.dst, mset.val, mset.n);
         }
 
+        // [Hazkey Community Patch]
+        // 投入前にスロットへ投入番号を割り当て、投入復帰後に計算キュー投入済み番号を公開する
+        const uint64_t hz_submit_seq = ggml_vk_hz_perf_on_submit(ctx, subctx);
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit(subctx, ctx->fence);
         } else if (almost_ready && !ctx->almost_ready_fence_pending) {
@@ -15572,6 +16034,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
         } else {
             ggml_vk_submit(subctx, {});
         }
+        ggml_vk_hz_perf_mark_submitted(ctx, hz_submit_seq);
         ctx->submit_pending = true;
 
 #ifdef GGML_VULKAN_CHECK_RESULTS
@@ -15639,10 +16102,14 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
         state.cv.notify_all();
         ctx->keepalive_thread.join();
     }
+    // [Hazkey Community Patch]
+    // 未投入スロットを破棄してから完了を待ち、診断用クエリプールを破棄する
+    ggml_vk_hz_perf_discard_unsubmitted(ctx, true);
     // discard any unsubmitted command buffers
     ctx->compute_ctx.reset();
     // wait for any pending command buffers to finish
     ggml_vk_synchronize(ctx);
+    ggml_vk_hz_perf_destroy(ctx);
 
     ggml_vk_graph_cleanup(ctx);
 
@@ -16222,23 +16689,44 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             cmd_buf = compute_ctx->s->buffer;
         }
 
+        // [Hazkey Community Patch]
+        // コマンドバッファを閉じる前に終端タイムスタンプを記録する
+        ggml_vk_hz_perf_end(ctx, compute_ctx);
         ggml_vk_ctx_end(compute_ctx);
 
         for (auto& cpy : compute_ctx->in_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
 
+        // [Hazkey Community Patch]
+        // 投入前にスロットへ投入番号を割り当て、投入復帰後に計算キュー投入済み番号を公開する
+        const uint64_t hz_submit_seq = ggml_vk_hz_perf_on_submit(ctx, compute_ctx);
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit(compute_ctx, ctx->fence);
-            VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "synchronize waitForFences", ctx->device);
+            ggml_vk_hz_perf_mark_submitted(ctx, hz_submit_seq);
+            {
+                // [Hazkey Community Patch]
+                // serialize_submissionsのwaitForFencesのみを計時する
+                ggml_vk_hz_wait_scope wait_scope;
+                VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "synchronize waitForFences", ctx->device);
+            }
             ctx->device->device.resetFences({ ctx->fence });
+            // [Hazkey Community Patch]
+            // 完了フェンス待機後にGPU区間を回収する
+            ggml_vk_hz_perf_on_fence_complete(ctx, hz_submit_seq);
         } else {
             ggml_vk_submit(compute_ctx, {});
+            ggml_vk_hz_perf_mark_submitted(ctx, hz_submit_seq);
         }
         ctx->submit_pending = true;
     }
 
     if (ctx->submit_pending) {
+        // [Hazkey Community Patch]
+        // fence投入前の投入済み番号を取得し、待機完了後に回収する
+        const uint64_t hz_fence_seq = ctx->device->serialize_submissions
+            ? 0
+            : ctx->hz_perf.submitted_seq.load(std::memory_order_acquire);
         if (ctx->device->serialize_submissions) {
             ctx->submit_pending = false;
         } else if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
@@ -16260,6 +16748,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
         if (!ctx->device->serialize_submissions) {
             ggml_vk_wait_for_fence(ctx);
+            // [Hazkey Community Patch]
+            // 通常の完了フェンス待機後にGPU区間を回収する
+            ggml_vk_hz_perf_on_fence_complete(ctx, hz_fence_seq);
         }
         ctx->submit_pending = false;
         if (cmd_buf) {
@@ -17207,7 +17698,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     auto const submit_after = [&](int start, int end) {
         if (ctx->device->serialize_submissions) {
+            // [Hazkey Community Patch]
+            // 投入済みの最大番号を待機前に取得し、完了後に回収する
+            const uint64_t hz_fence_seq = ctx->hz_perf.submitted_seq.load(std::memory_order_acquire);
             try {
+                // [Hazkey Community Patch]
+                // serialize_submissionsのwaitForFencesのみを計時する
+                ggml_vk_hz_wait_scope wait_scope;
                 auto res = ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX);
                 if (res != vk::Result::eSuccess) {
                     GGML_LOG_ERROR("ggml_vulkan: waitForFences error during serialized submission\n");
@@ -17222,6 +17719,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
             ctx->device->device.resetFences({ ctx->fence });
             ctx->submit_pending = false;
+            // [Hazkey Community Patch]
+            // 完了フェンス待機後にGPU区間を回収する
+            ggml_vk_hz_perf_on_fence_complete(ctx, hz_fence_seq);
             // [Hazkey Community Patch]
             // 自己検査の一時コンテキストはデバイスの診断情報を書き換えない
             if (!ctx->hz_in_selftest) {
@@ -17251,6 +17751,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             // Flush the current batch before recording a node that would push it over the flop threshold
             if (flops_per_submit != 0 && submitted_nodes > 0 && batch_flops + node_flops >= flops_per_submit) {
                 vk_context flush_ctx = ggml_vk_get_compute_ctx(ctx);
+                // [Hazkey Community Patch]
+                // FLOPS上限のフラッシュでコマンドバッファを閉じる前に終端タイムスタンプを記録する
+                ggml_vk_hz_perf_end(ctx, flush_ctx);
                 ggml_vk_ctx_end(flush_ctx);
                 flush_ctx->exit_tensor_idx = -1;
                 ctx->compute_ctx.reset();
@@ -17596,15 +18099,36 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // End the command buffer and submit/wait
         GGML_ASSERT(!ctx->compute_ctx.expired());
         compute_ctx = ctx->compute_ctx.lock();
+        // [Hazkey Community Patch]
+        // 演算時間の計測経路でも終端タイムスタンプ記録・投入番号割当・完了回収を通す
+        ggml_vk_hz_perf_end(ctx, compute_ctx);
         ggml_vk_ctx_end(compute_ctx);
 
         {
             // [Hazkey Community Patch]
             // device->fenceはGPUを起こすスレッドも使うため、device->mutexで保護する
             std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+            const uint64_t hz_submit_seq = ggml_vk_hz_perf_on_submit(ctx, compute_ctx);
+            std::vector<std::pair<ggml_backend_vk_context *, uint64_t>> hz_snapshot;
+            if (!ctx->device->hz_perf_ctxs.empty()) {
+                hz_snapshot = ggml_vk_hz_perf_snapshot_device_compute(ctx->device);
+            }
             ggml_vk_submit(compute_ctx, ctx->device->fence);
-            VK_CHECK(ctx->device->device.waitForFences({ ctx->device->fence }, true, UINT64_MAX), "GGML_VULKAN_PERF waitForFences", ctx->device);
+            ggml_vk_hz_perf_mark_submitted(ctx, hz_submit_seq);
+            if (hz_submit_seq > 0) {
+                hz_snapshot.emplace_back(ctx, hz_submit_seq);
+            }
+            {
+                // [Hazkey Community Patch]
+                // 演算時間の計測時のwaitForFencesのみを計時する
+                ggml_vk_hz_wait_scope wait_scope;
+                VK_CHECK(ctx->device->device.waitForFences({ ctx->device->fence }, true, UINT64_MAX), "GGML_VULKAN_PERF waitForFences", ctx->device);
+            }
             ctx->device->device.resetFences({ ctx->device->fence });
+            if (!hz_snapshot.empty()) {
+                ggml_vk_hz_perf_complete_device_compute(hz_snapshot);
+            }
+            ggml_vk_hz_perf_on_fence_complete(ctx, hz_submit_seq);
         }
         ctx->compute_ctx.reset();
 
@@ -18101,9 +18625,14 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
 
     vkev->tl_semaphore.value++;
     compute_ctx->s->signal_semaphores.push_back(vkev->tl_semaphore);
+    // [Hazkey Community Patch]
+    // イベント記録でコマンドバッファを閉じる前に終端を記録し、投入前後に番号を割り当て・公開する
+    ggml_vk_hz_perf_end(ctx, compute_ctx);
     ggml_vk_ctx_end(compute_ctx);
 
+    const uint64_t hz_submit_seq = ggml_vk_hz_perf_on_submit(ctx, compute_ctx);
     ggml_vk_submit(compute_ctx, {});
+    ggml_vk_hz_perf_mark_submitted(ctx, hz_submit_seq);
     ctx->submit_pending = true;
     vkev->cmd_buffer = cmd_buf;
     vkev->cmd_buffer_use_counter = cmd_buf->use_counter;
@@ -18664,6 +19193,163 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
 
 bool ggml_backend_is_vk(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_vk_guid());
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief 当該Vulkanバックエンドの診断用待機・GPU区間の計時を有効または無効にする
+ *
+ * 有効化時に専用のクエリプールを作成し、キューファミリーの情報をログへ1行出力する
+ * GPU区間が非対応でも待機の計時は動作するためtrueを返す
+ * @param backend 対象のバックエンド
+ * @param enabled 有効化ならtrue、無効化ならfalse
+ * @return 待機の計時に対応していればtrue
+ */
+static bool ggml_backend_vk_hz_perf_enable(ggml_backend_t backend, bool enabled) {
+    if (backend == nullptr || !ggml_backend_is_vk(backend) || backend->context == nullptr) {
+        return false;
+    }
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    if (ctx->hz_in_selftest) {
+        return false;
+    }
+    ggml_vk_hz_perf_state & hp = ctx->hz_perf;
+    if (!enabled) {
+        if (hp.enabled) {
+            hp.enabled = false;
+            ggml_vk_hz_perf_enabled_count.fetch_sub(1, std::memory_order_relaxed);
+        }
+        ggml_vk_hz_perf_discard_unsubmitted(ctx, ctx->compute_ctx.expired());
+        return true;
+    }
+    if (hp.enabled) {
+        return true;
+    }
+
+    // 共有の計算キューfence完了通知を受け取るため初回のみ登録する (device->mutexで保護)
+    if (!hp.registered && ctx->device) {
+        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+        ctx->device->hz_perf_ctxs.push_back(ctx);
+        hp.registered = true;
+    }
+
+    // 再有効化前に他のfence経路で完了済みの旧スロットを解放する (無効状態のため読み取り・欠測計上はしない)
+    if (hp.slots) {
+        ggml_vk_hz_perf_drain_completed(ctx);
+    }
+
+    const uint32_t qfi = ctx->device->compute_queue->queue_family_index;
+    if (!hp.pool_attempted) {
+        hp.pool_attempted = true;
+        hp.timestamp_period = ctx->device->properties.limits.timestampPeriod;
+        const std::vector<vk::QueueFamilyProperties> qf_props = ctx->device->physical_device.getQueueFamilyProperties();
+        if (qfi < qf_props.size()) {
+            hp.timestamp_valid_bits = qf_props[qfi].timestampValidBits;
+        }
+        if (hp.timestamp_valid_bits > 0 && hp.timestamp_period > 0.0f) {
+            try {
+                vk::QueryPoolCreateInfo ci;
+                ci.queryType = vk::QueryType::eTimestamp;
+                ci.queryCount = HZ_PERF_MAX_SLOTS * 2;
+                hp.query_pool = ctx->device->device.createQueryPool(ci);
+                hp.slots = std::make_unique<std::array<hz_perf_slot, HZ_PERF_MAX_SLOTS>>();
+                hp.timestamp_mask = (hp.timestamp_valid_bits >= 64)
+                    ? UINT64_MAX
+                    : ((1ULL << hp.timestamp_valid_bits) - 1ULL);
+                if (ctx->device->host_query_reset) {
+                    ctx->device->device.resetQueryPool(hp.query_pool, 0, HZ_PERF_MAX_SLOTS * 2);
+                    for (auto & slot : *hp.slots) {
+                        slot.state = HZ_PERF_SLOT_READY;
+                    }
+                    hp.free_count = 0;
+                } else {
+                    for (auto & slot : *hp.slots) {
+                        slot.state = HZ_PERF_SLOT_FREE;
+                    }
+                    hp.free_count = HZ_PERF_MAX_SLOTS;
+                }
+                hp.active_count = 0;
+                hp.gpu_supported = true;
+            } catch (const std::exception & e) {
+                if (hp.query_pool) {
+                    ctx->device->device.destroyQueryPool(hp.query_pool);
+                    hp.query_pool = nullptr;
+                }
+                hp.slots.reset();
+                hp.gpu_supported = false;
+                GGML_LOG_WARN("ggml_vulkan: hz_perf query pool creation failed on %s: %s\n", ctx->name.c_str(), e.what());
+            }
+        } else {
+            hp.gpu_supported = false;
+        }
+    }
+
+    hp.generation++;
+    hp.gpu_span_ns = 0;
+    hp.gpu_spans_measured = 0;
+    hp.gpu_spans_missing = 0;
+    // 開いたコマンドバッファが無い時のみ開始識別を消去する (生存中は2つ目のスロット作成を防ぐ)
+    if (ctx->compute_ctx.expired()) {
+        ggml_vk_hz_perf_clear_last_begin(hp);
+    } else {
+        hp.last_begin_pending_missing = false;
+    }
+    hp.enabled = true;
+    ggml_vk_hz_perf_enabled_count.fetch_add(1, std::memory_order_relaxed);
+
+    GGML_LOG_INFO("ggml_vulkan: hz_perf enabled on %s (queue_family=%u, timestampValidBits=%u, timestampPeriod=%.3f, gpu_spans=%s)\n",
+                  ctx->name.c_str(), qfi, hp.timestamp_valid_bits, hp.timestamp_period,
+                  hp.gpu_supported ? "on" : "unavailable");
+    return true;
+}
+
+// [Hazkey Community Patch]
+/**
+ * @brief 前回の回収以降に完了したGPU区間と欠測数を各出力先へ加算し0へ戻す
+ *
+ * 同期・待機は行わず、先に完了済みの投入番号まで回収してから、残る未完了区間を今回の世代の欠測として確定する
+ * @param backend 対象のバックエンド
+ * @param gpu_span_ns 完了済み区間の和 (ns) の加算先 (NULL可)
+ * @param gpu_spans_measured 計測済み区間数の加算先 (NULL可)
+ * @param gpu_spans_missing 欠測数の加算先 (NULL可)
+ */
+static void ggml_backend_vk_hz_perf_consume(ggml_backend_t backend, uint64_t * gpu_span_ns, uint32_t * gpu_spans_measured, uint32_t * gpu_spans_missing) {
+    if (backend == nullptr || !ggml_backend_is_vk(backend) || backend->context == nullptr) {
+        return;
+    }
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    if (ctx->hz_in_selftest) {
+        return;
+    }
+    ggml_vk_hz_perf_state & hp = ctx->hz_perf;
+    // 共有fence等の既存完了経路で進んだcompleted_seqまでを先に回収し、完了済みの区間を欠測にしない
+    ggml_vk_hz_perf_drain_completed(ctx);
+    if (hp.enabled) {
+        if (hp.slots && hp.active_count > 0) {
+            auto & slots = *hp.slots;
+            // この時点で未完了の区間を今回の世代の欠測として確定し、スロットは完了まで保持する
+            for (uint32_t i = 0; i < HZ_PERF_MAX_SLOTS; ++i) {
+                hz_perf_slot & slot = slots[i];
+                if (slot.has_op && !slot.retired && slot.generation == hp.generation &&
+                    (slot.state == HZ_PERF_SLOT_RECORDED || slot.state == HZ_PERF_SLOT_ENDED || slot.state == HZ_PERF_SLOT_SUBMITTED)) {
+                    slot.retired = true;
+                    hp.gpu_spans_missing++;
+                }
+            }
+        }
+    }
+    if (gpu_span_ns != nullptr) {
+        *gpu_span_ns += hp.gpu_span_ns;
+    }
+    if (gpu_spans_measured != nullptr) {
+        *gpu_spans_measured += hp.gpu_spans_measured;
+    }
+    if (gpu_spans_missing != nullptr) {
+        *gpu_spans_missing += hp.gpu_spans_missing;
+    }
+    hp.gpu_span_ns = 0;
+    hp.gpu_spans_measured = 0;
+    hp.gpu_spans_missing = 0;
 }
 
 int ggml_backend_vk_get_device_count() {
@@ -19603,7 +20289,12 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         vk::Semaphore sem = vkev->tl_semaphore.s;
         uint64_t val = vkev->tl_semaphore.value;
         vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
-        VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
+        {
+            // [Hazkey Community Patch]
+            // ホストのタイムラインセマフォの待機を計時する
+            ggml_vk_hz_wait_scope wait_scope;
+            VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
+        }
 
         // Reset and move submitted events
         for (auto& event : vkev->events_submitted) {
@@ -19738,6 +20429,14 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     // GPUのスリープを防ぐ設定を実行中に切り替える
     if (strcmp(name, "ggml_backend_vk_set_keepalive") == 0) {
         return (void *) ggml_backend_vk_set_keepalive;
+    }
+    // [Hazkey Community Patch]
+    // 診断用の待機計時・GPU区間の有効化と回収
+    if (strcmp(name, "ggml_backend_vk_hz_perf_enable") == 0) {
+        return (void *) ggml_backend_vk_hz_perf_enable;
+    }
+    if (strcmp(name, "ggml_backend_vk_hz_perf_consume") == 0) {
+        return (void *) ggml_backend_vk_hz_perf_consume;
     }
     return nullptr;
 }

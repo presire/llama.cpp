@@ -13,12 +13,17 @@
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+// [Hazkey Community Patch]
+// 診断用の計時で待機の集計先とCPU splitの計時先を設定するため
+#include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -749,6 +754,176 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     return (int) users.size();
 }
 
+// [Hazkey Community Patch]
+/** @brief 診断用の計時の単調時計 (ns) を返す */
+static int64_t llama_hz_perf_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+llama_context::hz_perf_guard::hz_perf_guard(llama_context * ctx)
+        : ctx(ctx), phase(LLAMA_HZ_PHASE_COUNT), t0(0), wait0(0), prev_sink(nullptr) {
+    // 親区間を開始し、呼び出し元のスレッドの待機の集計先を当該コンテキストに向ける
+    if (!ctx || !ctx->hz_perf_enabled || ctx->hz_perf_call_depth != 0) {
+        this->ctx = nullptr;
+        return;
+    }
+    ctx->hz_perf_call_depth  = 1;
+    ctx->hz_perf_phase_depth = 0;
+    ctx->hz_perf_wait_acc    = 0;
+    prev_sink = ggml_hz_perf_swap_wait_sink(&ctx->hz_perf_wait_acc);
+    t0 = llama_hz_perf_now_ns();
+}
+
+llama_context::hz_perf_guard::hz_perf_guard(llama_context * ctx, enum llama_hz_phase phase)
+        : ctx(ctx), phase(phase), t0(0), wait0(0), prev_sink(nullptr) {
+    // 親区間の内側の深さ1の段階のみ計時する
+    if (!ctx || !ctx->hz_perf_enabled || ctx->hz_perf_call_depth != 1 || ctx->hz_perf_phase_depth != 0 ||
+            phase < 0 || phase >= LLAMA_HZ_PHASE_COUNT) {
+        this->ctx = nullptr;
+        return;
+    }
+    ctx->hz_perf_phase_depth = 1;
+    if (phase == LLAMA_HZ_PHASE_COMPUTE) {
+        ctx->hz_perf_set_cpu_split_sched(&ctx->hz_perf_acc.cpu_split_ns, &ctx->hz_perf_acc.cpu_split_count);
+    }
+    t0    = llama_hz_perf_now_ns();
+    wait0 = ctx->hz_perf_wait_acc;
+}
+
+llama_context::hz_perf_guard::~hz_perf_guard() {
+    end();
+}
+
+void llama_context::hz_perf_guard::end() {
+    if (!ctx) {
+        return;
+    }
+    llama_context * c = ctx;
+    ctx = nullptr;
+
+    const int64_t t1 = llama_hz_perf_now_ns();
+
+    if (phase == LLAMA_HZ_PHASE_COUNT) {
+        ggml_hz_perf_swap_wait_sink(prev_sink);
+        c->hz_perf_call_depth  = 0;
+        c->hz_perf_phase_depth = 0;
+        c->hz_perf_acc.api_calls += 1;
+        c->hz_perf_acc.api_ns    += (uint64_t) (t1 - t0);
+        c->hz_perf_acc.wait_ns   += c->hz_perf_wait_acc;
+    } else {
+        if (phase == LLAMA_HZ_PHASE_COMPUTE) {
+            c->hz_perf_set_cpu_split_sched(nullptr, nullptr);
+        }
+        c->hz_perf_phase_depth = 0;
+        c->hz_perf_acc.phase_ns[phase]      += (uint64_t) (t1 - t0);
+        c->hz_perf_acc.phase_wait_ns[phase] += c->hz_perf_wait_acc - wait0;
+    }
+}
+
+bool llama_context::hz_perf_guard::active() const {
+    return ctx != nullptr;
+}
+
+void llama_context::hz_perf_set_cpu_split_sched(uint64_t * cpu_split_ns, uint32_t * cpu_split_count) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: CPU splitの加算先を保持し、現在のschedulerにも設定する
+    hz_perf_cpu_split_ns    = cpu_split_ns;
+    hz_perf_cpu_split_count = cpu_split_count;
+    if (sched) {
+        ggml_backend_sched_hz_perf_set_cpu_split(sched.get(), cpu_split_ns, cpu_split_count);
+    }
+}
+
+bool llama_context::hz_perf_set_enabled(bool enabled) {
+    // [Hazkey Community Patch]
+    // 診断用の計時を切り替え、Vulkanのバックエンドには待機とGPU区間の計時も伝える
+    if (!enabled) {
+        for (auto & backend : backends) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (!reg) {
+                continue;
+            }
+            auto * enable_fn = (bool (*)(ggml_backend_t, bool))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_hz_perf_enable");
+            if (enable_fn) {
+                enable_fn(backend.get(), false);
+            }
+        }
+        hz_perf_enabled       = false;
+        hz_perf_wait_measured = false;
+        return true;
+    }
+
+    // 有効化中の再呼び出しは積算値を保持する (Vulkanのバックエンド側と同じく冪等にする)
+    if (hz_perf_enabled) {
+        return true;
+    }
+
+    if (backends.empty()) {
+        return false;
+    }
+
+    bool wait_measured = true;
+    for (auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (reg_name && std::strcmp(reg_name, "Vulkan") == 0) {
+            auto * enable_fn = (bool (*)(ggml_backend_t, bool))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_hz_perf_enable");
+            if (enable_fn) {
+                if (!enable_fn(backend.get(), true)) {
+                    wait_measured = false;
+                }
+            } else {
+                wait_measured = false;
+            }
+        } else if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            wait_measured = false;
+        }
+    }
+
+    hz_perf_acc = {};
+    hz_perf_acc.struct_size = sizeof(struct llama_hz_perf);
+    hz_perf_enabled       = true;
+    hz_perf_wait_measured = wait_measured;
+    return true;
+}
+
+bool llama_context::hz_perf_consume(struct llama_hz_perf * out) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: 積算値を書き出して0に戻す (VulkanのGPU区間はprocで回収し、新たな同期はしない)
+    if (!hz_perf_enabled || out == nullptr || out->struct_size < sizeof(struct llama_hz_perf)) {
+        return false;
+    }
+
+    for (auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (!reg) {
+            continue;
+        }
+        auto * consume_fn = (void (*)(ggml_backend_t, uint64_t *, uint32_t *, uint32_t *))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_hz_perf_consume");
+        if (consume_fn) {
+            consume_fn(backend.get(), &hz_perf_acc.gpu_span_ns, &hz_perf_acc.gpu_spans_measured, &hz_perf_acc.gpu_spans_missing);
+        }
+    }
+
+    hz_perf_acc.struct_size   = sizeof(struct llama_hz_perf);
+    hz_perf_acc.wait_measured = hz_perf_wait_measured ? 1 : 0;
+
+    std::memcpy(out, &hz_perf_acc, sizeof(struct llama_hz_perf));
+
+    hz_perf_acc = {};
+    hz_perf_acc.struct_size   = sizeof(struct llama_hz_perf);
+    hz_perf_acc.wait_measured = hz_perf_wait_measured ? 1 : 0;
+
+    return true;
+}
+
 void llama_context::sched_new(const sched_params & params) {
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
@@ -762,6 +937,10 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+
+    // [Hazkey Community Patch]
+    // 診断用の計時: CPU splitの計時の設定を新しいschedulerへ引き継ぐ
+    ggml_backend_sched_hz_perf_set_cpu_split(sched.get(), hz_perf_cpu_split_ns, hz_perf_cpu_split_count);
 
     sched_params_cur = params;
 }
@@ -1820,6 +1999,13 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: 有効化した公開APIの内側のubatchのみ数える
+    const bool hz_perf_active = hz_perf_enabled && hz_perf_call_depth == 1 && hz_perf_phase_depth == 0;
+    if (hz_perf_active) {
+        hz_perf_acc.ubatch_count += 1;
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1837,6 +2023,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        // [Hazkey Community Patch]
+        // 診断用の計時: 再利用した回数
+        if (hz_perf_active) {
+            hz_perf_acc.graph_reuse_count += 1;
+        }
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -1846,7 +2037,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
-        gf = model.build_graph(gparams);
+        // [Hazkey Community Patch]
+        // 診断用の計時: グラフの構築の段階
+        if (hz_perf_active) {
+            hz_perf_acc.graph_build_count += 1;
+        }
+        {
+            llama_context::hz_perf_guard hz_perf_guard_build(this, LLAMA_HZ_PHASE_BUILD);
+            gf = model.build_graph(gparams);
+        }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1856,10 +2055,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+        // [Hazkey Community Patch]
+        // 診断用の計時: グラフの割り当ての段階
+        {
+            llama_context::hz_perf_guard hz_perf_guard_alloc(this, LLAMA_HZ_PHASE_ALLOC);
+            if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
         }
 
         gf_res_prev_active = res;
@@ -1867,6 +2071,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
+        // [Hazkey Community Patch]
+        // 診断用の計時: 入力の設定の段階
+        llama_context::hz_perf_guard hz_perf_guard_set_inputs(this, LLAMA_HZ_PHASE_SET_INPUTS);
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
@@ -2219,9 +2426,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    if (!balloc->init(batch_inp, vocab, output_all)) {
-        LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
-        return -1;
+    // [Hazkey Community Patch]
+    // 診断用の計時: バッチの初期化の段階
+    {
+        llama_context::hz_perf_guard hz_perf_guard_batch(this, LLAMA_HZ_PHASE_BATCH);
+        if (!balloc->init(batch_inp, vocab, output_all)) {
+            LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+            return -1;
+        }
     }
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
@@ -2276,12 +2488,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
-    sched_reserve();
+    // [Hazkey Community Patch]
+    // 診断用の計時: スケジューラの予約の段階
+    {
+        llama_context::hz_perf_guard hz_perf_guard_reserve(this, LLAMA_HZ_PHASE_RESERVE);
+        sched_reserve();
+    }
 
     bool did_optimize = false;
 
     // handle any pending shifts/copies
-    memory_update(false);
+    // [Hazkey Community Patch]
+    // 診断用の計時: メモリの更新の段階
+    {
+        llama_context::hz_perf_guard hz_perf_guard_memory(this, LLAMA_HZ_PHASE_MEMORY_UPDATE);
+        memory_update(false);
+    }
 
     llama_memory_context_ptr mctx;
 
@@ -2306,10 +2528,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     if (!did_optimize) {
                         did_optimize = true;
 
-                        if (memory_update(true)) {
-                            LLAMA_LOG_DEBUG("%s: retrying batch size %d after cache optimization\n", __func__, balloc->get_n_tokens());
+                        // [Hazkey Community Patch]
+                        // 診断用の計時: メモリの更新の段階 (キャッシュ最適化後の再試行)
+                        {
+                            llama_context::hz_perf_guard hz_perf_guard_memory(this, LLAMA_HZ_PHASE_MEMORY_UPDATE);
+                            if (memory_update(true)) {
+                                LLAMA_LOG_DEBUG("%s: retrying batch size %d after cache optimization\n", __func__, balloc->get_n_tokens());
 
-                            continue;
+                                continue;
+                            }
                         }
                     }
 
@@ -2329,10 +2556,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
-        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
-        return -2;
-    };
+    // [Hazkey Community Patch]
+    // 診断用の計時: 出力バッファの予約の段階
+    {
+        llama_context::hz_perf_guard hz_perf_guard_output_reserve(this, LLAMA_HZ_PHASE_OUTPUT_RESERVE);
+        if (output_reserve(n_outputs_all) < n_outputs_all) {
+            LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
+            return -2;
+        }
+    }
 
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
@@ -2434,6 +2666,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
+
+        // [Hazkey Community Patch]
+        // 診断用の計時: 取り出しの段階
+        llama_context::hz_perf_guard hz_perf_guard_output(this, LLAMA_HZ_PHASE_OUTPUT);
 
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
@@ -2562,6 +2798,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
         }
+
+        hz_perf_guard_output.end();
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
@@ -3153,6 +3391,10 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: 演算の段階 (公開APIの内側の深さ1のみ、memory_updateの補助グラフは含めない)
+    llama_context::hz_perf_guard hz_perf_guard_compute(this, LLAMA_HZ_PHASE_COMPUTE);
+
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -3177,6 +3419,12 @@ ggml_status llama_context::graph_compute(
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    // [Hazkey Community Patch]
+    // 診断用の計時: 実行したsplitの数を数える
+    if (hz_perf_guard_compute.active()) {
+        hz_perf_acc.split_count += (uint32_t) ggml_backend_sched_get_n_splits(sched.get());
     }
 
     // stop polling while the other backends wrap up
@@ -4758,6 +5006,24 @@ bool llama_vulkan_set_keepalive(const char * device, int32_t seconds) {
     return set_fn(device, seconds);
 }
 
+bool llama_hz_perf_set_enabled(struct llama_context * ctx, bool enabled) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: コンテキストの計時を切り替える
+    if (!ctx) {
+        return false;
+    }
+    return ctx->hz_perf_set_enabled(enabled);
+}
+
+bool llama_hz_perf_consume(struct llama_context * ctx, struct llama_hz_perf * out) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: 積算値を書き出して0に戻す
+    if (!ctx) {
+        return false;
+    }
+    return ctx->hz_perf_consume(out);
+}
+
 void llama_attach_threadpool(
             llama_context * ctx,
         ggml_threadpool_t   threadpool,
@@ -4802,12 +5068,22 @@ void llama_synchronize(llama_context * ctx) {
 }
 
 float * llama_get_logits(llama_context * ctx) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: 公開APIの親区間とlogits取得の段階
+    llama_context::hz_perf_guard hz_perf_guard_api(ctx);
+    llama_context::hz_perf_guard hz_perf_guard_phase(ctx, LLAMA_HZ_PHASE_GET_LOGITS);
+
     ctx->synchronize();
 
     return ctx->get_logits();
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: 公開APIの親区間とlogits取得の段階
+    llama_context::hz_perf_guard hz_perf_guard_api(ctx);
+    llama_context::hz_perf_guard hz_perf_guard_phase(ctx, LLAMA_HZ_PHASE_GET_LOGITS);
+
     ctx->synchronize();
 
     float * res = nullptr;
@@ -5143,10 +5419,20 @@ size_t llama_state_seq_get_size(llama_context * ctx, llama_seq_id seq_id) {
 }
 
 size_t llama_state_seq_get_data(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: 公開APIの親区間と状態の入出力の段階
+    llama_context::hz_perf_guard hz_perf_guard_api(ctx);
+    llama_context::hz_perf_guard hz_perf_guard_phase(ctx, LLAMA_HZ_PHASE_STATE_IO);
+
     return llama_state_seq_get_data_ext(ctx, dst, size, seq_id, 0);
 }
 
 size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: 公開APIの親区間と状態の入出力の段階
+    llama_context::hz_perf_guard hz_perf_guard_api(ctx);
+    llama_context::hz_perf_guard hz_perf_guard_phase(ctx, LLAMA_HZ_PHASE_STATE_IO);
+
     return llama_state_seq_set_data_ext(ctx, src, size, seq_id, 0);
 }
 
@@ -5195,8 +5481,19 @@ int llama_context::encode(const llama_batch & batch_inp) {
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
-    llama_batch_compat compat(this, batch_inp);
-    return decode(*compat.batch_ext);
+    // [Hazkey Community Patch]
+    // 診断用の計時: 互換バッチの生成と破棄をバッチの段階へ積む (内側のdecodeの段階と重ねない)
+    std::optional<llama_batch_compat> compat;
+    {
+        llama_context::hz_perf_guard hz_perf_guard_batch(this, LLAMA_HZ_PHASE_BATCH);
+        compat.emplace(this, batch_inp);
+    }
+    const int ret = decode(*compat->batch_ext);
+    {
+        llama_context::hz_perf_guard hz_perf_guard_batch(this, LLAMA_HZ_PHASE_BATCH);
+        compat.reset();
+    }
+    return ret;
 }
 
 ///
@@ -5215,6 +5512,10 @@ int32_t llama_encode(
 int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
+    // [Hazkey Community Patch]
+    // 診断用の計時: 公開APIの親区間 (互換バッチの生成と破棄を含む)
+    llama_context::hz_perf_guard hz_perf_guard_api(ctx);
+
     const int ret = ctx->decode(batch);
     if (ret != 0 && ret != 1) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);

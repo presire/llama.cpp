@@ -114,6 +114,17 @@ extern "C" {
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 
+    // [Hazkey Community Patch]
+    // 診断用のホスト待機の集計先 (スレッド局所、llama_hz_perfの計時中の呼び出し元のスレッドにのみ設定する)
+    // 集計先を設定し、前の集計先を返す (呼び出し側が出口で戻す)
+    GGML_API uint64_t * ggml_hz_perf_swap_wait_sink(uint64_t * sink);
+    // 集計先が設定されている時のみtrueを返す (時計を読む前の分岐に使用する)
+    GGML_API bool       ggml_hz_perf_wait_sink_active(void);
+    // 集計先へ待機時間 (ns) を加える (集計先が無いスレッドでは何もしない)
+    GGML_API void       ggml_hz_perf_add_wait(uint64_t ns);
+    // CPU splitの計時 (llama_hz_perf) の加算先をschedulerに設定する (NULLで解除する)
+    GGML_API void       ggml_backend_sched_hz_perf_set_cpu_split(struct ggml_backend_sched * sched, uint64_t * cpu_split_ns, uint32_t * cpu_split_count);
+
     //
     // Backend (stream)
     //

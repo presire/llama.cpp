@@ -517,4 +517,67 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+public:
+    // [Hazkey Community Patch]
+    /**
+     * @brief 診断用の計時 (llama_hz_perf) の区間
+     *
+     * 有効化されたコンテキストの公開APIの親区間と、その内側の深さ1の段階のみを計測する
+     * 条件を満たさない場合は何もしない
+     */
+    struct hz_perf_guard {
+        llama_context * ctx;       // 計測中のコンテキスト (計測しない場合と終了後はnullptr)
+        int             phase;     // 段階 (親区間はLLAMA_HZ_PHASE_COUNT)
+        int64_t         t0;        // 開始時の単調時計 (ns)
+        uint64_t        wait0;     // 開始時の待機の積算値 (ns)
+        uint64_t *      prev_sink; // 親区間の開始前の待機の集計先
+
+        /** @brief 公開APIの親区間を開始する (入れ子の公開APIは計測しない) */
+        explicit hz_perf_guard(llama_context * ctx);
+        /** @brief 親区間の内側の深さ1の段階を開始する */
+        hz_perf_guard(llama_context * ctx, enum llama_hz_phase phase);
+        ~hz_perf_guard();
+
+        hz_perf_guard(const hz_perf_guard &) = delete;
+        hz_perf_guard & operator=(const hz_perf_guard &) = delete;
+
+        /** @brief 区間を閉じて積算する (2回目以降は何もしない) */
+        void end();
+        /** @brief 計測中の区間ならtrueを返す */
+        bool active() const;
+    };
+
+    /**
+     * @brief 診断用の計時を切り替える
+     *
+     * 有効化時はVulkanのバックエンドへ待機とGPU区間の計時も伝え、積算値を0に戻す
+     * @param enabled 有効化ならtrue、無効化ならfalse
+     * @return 切り替えた場合はtrue (バックエンドが無い場合の有効化はfalse)
+     */
+    bool hz_perf_set_enabled(bool enabled);
+    /**
+     * @brief 積算値を書き出して0に戻す
+     *
+     * VulkanのGPU区間はprocで回収し、新たな同期はしない
+     * @param out 書き出し先 (struct_sizeを設定しておく)
+     * @return 有効化されていて書き出した場合はtrue
+     */
+    bool hz_perf_consume(struct llama_hz_perf * out);
+    /**
+     * @brief CPU splitの加算先を保持し、現在のschedulerにも設定する
+     * @param cpu_split_ns 計時の加算先 (nullptrで解除する)
+     * @param cpu_split_count 回数の加算先 (nullptrで解除する)
+     */
+    void hz_perf_set_cpu_split_sched(uint64_t * cpu_split_ns, uint32_t * cpu_split_count);
+
+private:
+    bool                 hz_perf_enabled          = false;   // 診断用の計時が有効か
+    bool                 hz_perf_wait_measured    = false;   // 全てのバックエンドで待機を計時できるか
+    int                  hz_perf_call_depth       = 0;       // 計測中の親区間の深さ (0か1)
+    int                  hz_perf_phase_depth      = 0;       // 計測中の段階の深さ (0か1)
+    uint64_t             hz_perf_wait_acc         = 0;       // 親区間の待機の積算値 (ns)
+    uint64_t *           hz_perf_cpu_split_ns     = nullptr; // schedulerの作り直し後にも引き継ぐCPU splitの計時の加算先
+    uint32_t *           hz_perf_cpu_split_count  = nullptr; // schedulerの作り直し後にも引き継ぐCPU splitの回数の加算先
+    struct llama_hz_perf hz_perf_acc              = {};      // consumeまでの積算値
 };

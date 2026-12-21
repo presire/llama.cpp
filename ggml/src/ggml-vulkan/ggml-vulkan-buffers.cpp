@@ -421,9 +421,29 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
         memset(mset.dst, mset.val, mset.n);
     }
 
+    // [Hazkey Community Patch]
+    // 計算キューの共有fenceのみ、投入前に各登録コンテキストの投入済み番号を記録する (転送キューのfenceでは代用しない)
+    // 呼び出し元がdevice->mutexを保持しているためhz_perf_ctxsとdevice->fenceは保護されている
+    const bool hz_is_compute_queue =
+        subctx->p && subctx->p->q && subctx->p->q->handle == device->compute_queue->handle;
+    std::vector<std::pair<ggml_backend_vk_context *, uint64_t>> hz_snapshot;
+    if (hz_is_compute_queue && !device->hz_perf_ctxs.empty()) {
+        hz_snapshot = ggml_vk_hz_perf_snapshot_device_compute(device);
+    }
+
     ggml_vk_submit(subctx, device->fence);
-    VK_CHECK(device->device.waitForFences({ device->fence }, true, UINT64_MAX), "vk_submit_sync waitForFences", device);
+    {
+        // [Hazkey Community Patch]
+        // 同期コピー等のwaitForFencesのみを計時する (投入・コピー・リセットは除く)
+        ggml_vk_hz_wait_scope wait_scope;
+        VK_CHECK(device->device.waitForFences({ device->fence }, true, UINT64_MAX), "vk_submit_sync waitForFences", device);
+    }
     device->device.resetFences({ device->fence });
+    // [Hazkey Community Patch]
+    // 計算キューのfence完了後、投入前スナップショットまでの完了済み番号を進める
+    if (!hz_snapshot.empty()) {
+        ggml_vk_hz_perf_complete_device_compute(hz_snapshot);
+    }
     ggml_vk_queue_command_pools_cleanup(device);
 
     for (auto & cpy : subctx->out_memcpys) {

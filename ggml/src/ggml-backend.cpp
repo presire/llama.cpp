@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <chrono>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +30,25 @@
 #include <sys/sysctl.h>
 #endif
 
+// [Hazkey Community Patch]
+// 診断用のホスト待機の集計先の実体 (ggml-baseに1つのみ置き、libllamaとバックエンドのDSOから共有する)
+static thread_local uint64_t * ggml_hz_perf_wait_sink = nullptr;
+
+uint64_t * ggml_hz_perf_swap_wait_sink(uint64_t * sink) {
+    uint64_t * prev = ggml_hz_perf_wait_sink;
+    ggml_hz_perf_wait_sink = sink;
+    return prev;
+}
+
+bool ggml_hz_perf_wait_sink_active(void) {
+    return ggml_hz_perf_wait_sink != nullptr;
+}
+
+void ggml_hz_perf_add_wait(uint64_t ns) {
+    if (ggml_hz_perf_wait_sink != nullptr) {
+        *ggml_hz_perf_wait_sink += ns;
+    }
+}
 
 // backend buffer type
 
@@ -1274,6 +1294,11 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // [Hazkey Community Patch]
+    // 診断用のCPU splitの計時 (llama_hz_perf) の加算先 (NULLの間は計測しない)
+    uint64_t * hz_perf_cpu_split_ns;
+    uint32_t * hz_perf_cpu_split_count;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2340,8 +2365,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        // [Hazkey Community Patch]
+        // 診断用にCPU型のバックエンドのcompute呼び出しのみを計時する (計時先が無い時は時計を読まない)
+        const bool hz_cpu_split =
+            sched->hz_perf_cpu_split_ns != NULL && sched->hz_perf_cpu_split_count != NULL &&
+            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+
         if (!sched->callback_eval) {
+            std::chrono::steady_clock::time_point hz_t0;
+            if (hz_cpu_split) {
+                hz_t0 = std::chrono::steady_clock::now();
+            }
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (hz_cpu_split) {
+                *sched->hz_perf_cpu_split_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - hz_t0).count();
+                *sched->hz_perf_cpu_split_count += 1;
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2363,7 +2403,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
 
+                // [Hazkey Community Patch]
+                // 評価コールバック経路のCPU compute呼び出しも計時する
+                std::chrono::steady_clock::time_point hz_t0;
+                if (hz_cpu_split) {
+                    hz_t0 = std::chrono::steady_clock::now();
+                }
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                if (hz_cpu_split) {
+                    *sched->hz_perf_cpu_split_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - hz_t0).count();
+                    // 1つのsplitを複数のノード範囲に分けて実行するため、回数はsplitごとに1回のみ数える
+                    if (j0 == 0) {
+                        *sched->hz_perf_cpu_split_count += 1;
+                    }
+                }
                 if (ec != GGML_STATUS_SUCCESS) {
                     return ec;
                 }
@@ -2611,6 +2665,14 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+// [Hazkey Community Patch]
+/** @brief CPU splitの計時 (llama_hz_perf) の加算先をschedulerに設定する (NULLで解除する) */
+void ggml_backend_sched_hz_perf_set_cpu_split(struct ggml_backend_sched * sched, uint64_t * cpu_split_ns, uint32_t * cpu_split_count) {
+    GGML_ASSERT(sched);
+    sched->hz_perf_cpu_split_ns    = cpu_split_ns;
+    sched->hz_perf_cpu_split_count = cpu_split_count;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

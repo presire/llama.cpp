@@ -63,6 +63,10 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #endif
 
 #include <algorithm>
+// [Hazkey Community Patch]
+// 診断用のホスト待機と状態同期で使用する
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <iomanip>
@@ -780,6 +784,9 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
 };
 
 class vk_memory_logger;
+// [Hazkey Community Patch]
+// 共有の計算キューfence完了を通知するための前方宣言
+struct ggml_backend_vk_context;
 
 struct vk_device_struct {
     std::recursive_mutex mutex;
@@ -835,6 +842,9 @@ struct vk_device_struct {
     bool shader_int64;
     bool buffer_device_address;
     bool vulkan_memory_model;
+    // [Hazkey Community Patch]
+    // 診断用クエリプールの初回リセットで使用する
+    bool host_query_reset {};
     bool shader_clock;
 
     bool add_rms_fusion;
@@ -1176,6 +1186,10 @@ struct vk_device_struct {
 
     std::unique_ptr<vk_memory_logger> memory_logger;
 
+    // [Hazkey Community Patch]
+    // 診断用GPU区間の計算キューfence完了を伝える登録コンテキスト (device->mutexで保護する)
+    std::vector<ggml_backend_vk_context *> hz_perf_ctxs {};
+
     ~vk_device_struct();
 
 };
@@ -1406,6 +1420,131 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+// [Hazkey Community Patch]
+/// Vulkan DSO内で診断用計時が有効なバックエンドコンテキスト数 (無効時はDSO跨ぎの呼び出しを避ける)
+inline std::atomic<uint32_t> ggml_vk_hz_perf_enabled_count {0};
+
+// [Hazkey Community Patch]
+/**
+ * @brief ホスト待機の計時用スコープ
+ *
+ * Vulkan DSO内で有効なコンテキストがあり、かつ呼び出し元スレッドに集計先がある場合のみ時計を読む
+ */
+struct ggml_vk_hz_wait_scope {
+    bool active;                                 // 入口で集計先が有効だったか
+    std::chrono::steady_clock::time_point start; // 待機開始の単調時計
+
+    ggml_vk_hz_wait_scope()
+        : active(ggml_vk_hz_perf_enabled_count.load(std::memory_order_relaxed) != 0 && ggml_hz_perf_wait_sink_active()) {
+        if (active) {
+            start = std::chrono::steady_clock::now();
+        }
+    }
+
+    ~ggml_vk_hz_wait_scope() {
+        finish();
+    }
+
+    /** @brief 待機時間を集計先へ加算し、以後の加算を止める (スコープの終了前に区間を閉じる場合に使用する) */
+    void finish() {
+        if (active) {
+            const auto end = std::chrono::steady_clock::now();
+            const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+            ggml_hz_perf_add_wait(ns);
+            active = false;
+        }
+    }
+
+    ggml_vk_hz_wait_scope(const ggml_vk_hz_wait_scope &) = delete;
+    ggml_vk_hz_wait_scope & operator=(const ggml_vk_hz_wait_scope &) = delete;
+};
+
+// [Hazkey Community Patch]
+/// 診断用GPU区間のクエリプールスロット数 (1スロットは開始と終端の2クエリ)
+static constexpr uint32_t HZ_PERF_MAX_SLOTS = 256;
+
+// [Hazkey Community Patch]
+/**
+ * @brief 診断用GPU区間のクエリプールスロットの状態
+ */
+enum hz_perf_slot_state : uint8_t {
+    HZ_PERF_SLOT_FREE,      // 再利用可能 (使用時に同一コマンドバッファ内でcmdResetQueryPoolする)
+    HZ_PERF_SLOT_READY,     // 初回ホストリセット済みで書き込み可能
+    HZ_PERF_SLOT_RECORDED,  // 開始タイムスタンプのみ記録済み (終端未記録)
+    HZ_PERF_SLOT_ENDED,     // 開始と終端を記録済み (未投入)
+    HZ_PERF_SLOT_SUBMITTED, // 投入済み (完了フェンス待ち)
+};
+
+// [Hazkey Community Patch]
+/**
+ * @brief 診断用GPU区間の1スロットの追跡情報
+ */
+struct hz_perf_slot {
+    hz_perf_slot_state state = HZ_PERF_SLOT_FREE; // スロットの現在の状態
+    uint64_t generation = 0;                      // 計測世代
+    uint64_t submit_seq = 0;                      // 投入時に振った単調増加番号
+    vk_command_buffer * cmd_buf = nullptr;        // 記録先のコマンドバッファ
+    uint64_t cmd_buf_use_counter = 0;             // 記録時のコマンドバッファ使用カウンタ
+    bool has_op = false;                          // 当該コマンドバッファに実際の演算を記録したか
+    bool retired = false;                         // consume欠測確定・無効化・空CBのため読み取り対象外か
+};
+
+// [Hazkey Community Patch]
+/**
+ * @brief バックエンドごとの診断用GPU区間の状態
+ *
+ * 旧perf loggerのquery_poolとは完全に分離し、無効時はプールとスロット配列を確保しない
+ *
+ * 所有者は同じバックエンドコンテキストを直列に呼ぶ呼び出し元である
+ * 他スレッドの共有fence (ggml_vk_submit_sync等) から参照されるのはatomicのsubmitted_seq / completed_seqのみで、
+ * 登録リストdevice->hz_perf_ctxsと共有のdevice->fenceはdevice->mutexで保護する
+ */
+struct ggml_vk_hz_perf_state {
+    bool enabled = false;                                                  // 当該バックエンドの計時が有効か
+    bool registered = false;                                               // device->hz_perf_ctxsへ登録済みか
+    bool pool_attempted = false;                                           // クエリプールの作成を試みたか
+    bool gpu_supported = false;                                            // GPU区間を計測可能か
+    uint32_t timestamp_valid_bits = 0;                                     // 計算キューのtimestampValidBits
+    uint64_t timestamp_mask = 0;                                           // 有効ビット幅の一周用マスク
+    float timestamp_period = 0.0f;                                         // 1ティックあたりのns
+    vk::QueryPool query_pool {};                                           // 専用のタイムスタンプ用クエリプール
+    uint64_t generation = 0;                                               // 計測世代 (enableのfalse->trueで単調増加)
+    uint64_t submit_seq = 0;                                               // 投入時に採番する単調増加番号
+    std::atomic<uint64_t> submitted_seq {0};                               // 計算キューへのsubmitが復帰した最大番号
+    std::atomic<uint64_t> completed_seq {0};                               // 計算キューのfenceで完了確認済みの最大番号
+    uint64_t gpu_span_ns = 0;                                              // 完了済み区間の合計 (ns)
+    uint32_t gpu_spans_measured = 0;                                       // 計測できた区間の数
+    uint32_t gpu_spans_missing = 0;                                        // 欠測の数
+    vk_command_buffer * last_begin_cb = nullptr;                           // 開始処理済みのコマンドバッファ (endまで保持)
+    uint64_t last_begin_use_counter = 0;                                   // 同上の使用カウンタ
+    uint64_t last_begin_gen = 0;                                           // 同上の開始時世代
+    bool last_begin_has_op = false;                                        // 開始処理済みコマンドバッファに演算があるか
+    bool last_begin_pending_missing = false;                               // 非対応・枯渇で演算記録確定待ちの欠測があるか
+    uint32_t next_slot_hint = 0;                                           // 空きスロット探索の開始位置
+    uint32_t free_count = 0;                                               // HZ_PERF_SLOT_FREEのスロット数
+    uint32_t active_count = 0;                                             // FREEとREADY以外のスロット数
+    std::unique_ptr<std::array<hz_perf_slot, HZ_PERF_MAX_SLOTS>> slots {}; // スロット追跡配列 (初回有効化時に確保)
+};
+
+// [Hazkey Community Patch]
+/**
+ * @brief 計算キューの共有fence投入前に各登録コンテキストの投入済み番号を取得する
+ *
+ * 呼び出し元がdevice->mutexを保持していること
+ * @param device 対象のVulkanデバイス
+ * @return (コンテキスト, submitted_seq) のスナップショット
+ */
+std::vector<std::pair<ggml_backend_vk_context *, uint64_t>> ggml_vk_hz_perf_snapshot_device_compute(const vk_device & device);
+
+// [Hazkey Community Patch]
+/**
+ * @brief 計算キューの共有fence完了後に各登録コンテキストのcompleted_seqを進める
+ *
+ * 呼び出し元がdevice->mutexを保持していること
+ * @param snapshot 投入前に取得したスナップショット
+ */
+void ggml_vk_hz_perf_complete_device_compute(const std::vector<std::pair<ggml_backend_vk_context *, uint64_t>> & snapshot);
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1484,6 +1623,10 @@ struct ggml_backend_vk_context {
     bool hz_in_selftest {};
     hz_fusion_force hz_force {HZ_FUSION_FORCE_DEFAULT};
     uint32_t hz_fired[HZ_FIRE_COUNT] {};
+
+    // [Hazkey Community Patch]
+    // 診断用GPU区間の状態 (旧perf loggerのquery_poolとは分離する)
+    ggml_vk_hz_perf_state hz_perf {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

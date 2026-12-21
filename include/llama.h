@@ -535,6 +535,51 @@ extern "C" {
     // 環境変数GGML_VK_KEEPALIVEが正の値の場合もfalseを返す (環境変数を優先)
     LLAMA_API bool llama_vulkan_set_keepalive(const char * device, int32_t seconds);
 
+    // [Hazkey Community Patch]
+    // 診断用の計時 (呼び出し側がstruct_sizeにsizeof(struct llama_hz_perf) を入れる)
+    // 計時するのは公開APIのllama_decode、llama_get_logits(_ith)、llama_state_seq_get/set_dataのみ
+    enum llama_hz_phase {
+        LLAMA_HZ_PHASE_BATCH,          // balloc->init、互換バッチの生成と破棄
+        LLAMA_HZ_PHASE_RESERVE,        // sched_reserve
+        LLAMA_HZ_PHASE_MEMORY_UPDATE,  // memory_update (K-shift等の補助グラフを含む)
+        LLAMA_HZ_PHASE_OUTPUT_RESERVE, // output_reserve
+        LLAMA_HZ_PHASE_SET_INPUTS,     // res->set_inputs
+        LLAMA_HZ_PHASE_BUILD,          // build_graph (再利用時は0)
+        LLAMA_HZ_PHASE_ALLOC,          // ggml_backend_sched_alloc_graph
+        LLAMA_HZ_PHASE_COMPUTE,        // graph_compute (CPUは演算、Vulkanは記録と投入)
+        LLAMA_HZ_PHASE_OUTPUT,         // decode内の取り出し
+        LLAMA_HZ_PHASE_GET_LOGITS,     // llama_get_logits(_ith) のsynchronize・output_reorder・取得
+        LLAMA_HZ_PHASE_STATE_IO,       // llama_state_seq_get/set_data
+        LLAMA_HZ_PHASE_COUNT,
+    };
+
+    struct llama_hz_perf {
+        uint32_t struct_size;
+        uint32_t api_calls;                           // 計時した公開API呼び出しの数
+        uint64_t api_ns;                              // 親: 計時した公開APIの入口から出口まで
+        uint64_t wait_ns;                             // api_nsの内の計測済みホスト待機の合計
+        uint64_t phase_ns[LLAMA_HZ_PHASE_COUNT];      // 段階の壁時計 (待機を含む)
+        uint64_t phase_wait_ns[LLAMA_HZ_PHASE_COUNT]; // 段階の内の待機
+        uint64_t cpu_split_ns;                        // COMPUTEの内数: CPUバックエンドで演算したsplit
+        uint64_t gpu_span_ns;                         // 参考値: Vulkan計算キューのコマンドバッファ別区間の和 (層の和に入れない)
+        uint32_t ubatch_count;
+        uint32_t graph_build_count;
+        uint32_t graph_reuse_count;
+        uint32_t split_count;
+        uint32_t cpu_split_count;
+        uint32_t gpu_spans_measured;
+        uint32_t gpu_spans_missing;
+        uint32_t wait_measured;                       // 1: 全バックエンドが待機の計時に対応 (CPUのみも1)、0: 待機は欠測
+    };
+
+    // 当該コンテキストの計時を有効/無効にする (Vulkanのバックエンドには待機とGPU区間の計時も切り替える)
+    // 計時の機能が使えない場合はfalseを返す
+    LLAMA_API bool llama_hz_perf_set_enabled(struct llama_context * ctx, bool enabled);
+
+    // 積算値をoutへ書き出して0に戻す (新たな同期は起こさない)
+    // 有効化していない時とout->struct_sizeが足りない時はfalseを返す
+    LLAMA_API bool llama_hz_perf_consume(struct llama_context * ctx, struct llama_hz_perf * out);
+
     // Optional: an auto threadpool gets created in ggml if not passed explicitly
     LLAMA_API void llama_attach_threadpool(
             struct llama_context * ctx,
