@@ -196,6 +196,9 @@ enum llm_arch {
     LLM_ARCH_INKLING2,
     LLM_ARCH_INKLING2_LOOP,
     LLM_ARCH_DOMYN_EDGE,
+    // [Hazkey Community Patch]
+    // zenz-v3.5 (azooKey/llama.cppのPR #1と同じ名前)
+    LLM_ARCH_ZENZ_HC4,
     LLM_ARCH_UNKNOWN,
 };
 
@@ -930,6 +933,17 @@ enum llm_tensor {
     LLM_TENSOR_DSPARK_MASK_EMBD,
     LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,
     LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,
+    // [Hazkey Community Patch]
+    // zenz-hc4: 残差4本の読み書きの重み、gateとupをまとめたFFN、直前のトークン列で引く表
+    LLM_TENSOR_HC_ATTN_ROUTER,
+    LLM_TENSOR_HC_FFN_ROUTER,
+    LLM_TENSOR_FFN_GATE_UP,
+    LLM_TENSOR_ENGRAM_TABLE2,
+    LLM_TENSOR_ENGRAM_TABLE3,
+    LLM_TENSOR_ENGRAM_TABLE4,
+    LLM_TENSOR_ENGRAM_QUERY,
+    LLM_TENSOR_ENGRAM_KEY,
+    LLM_TENSOR_ENGRAM_VALUE,
     LLM_TENSOR_ENGRAM_KV,
     LLM_TENSOR_ENGRAM_GATE,
     LLM_TENSOR_ENGRAM_KV_B,          // hy_v4_flash: bias on the fused key/value projections

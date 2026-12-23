@@ -411,6 +411,9 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_kolibri1(params);
         case LLM_ARCH_DOMYN_EDGE:
             return new llama_model_domyn_edge(params);
+        // [Hazkey Community Patch]
+        case LLM_ARCH_ZENZ_HC4:
+            return new llama_model_zenz_hc4(params);
         default:
             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
     }
@@ -1641,6 +1644,16 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         hparams.act_cls = it->second;
     }
     ml.get_key(LLM_KV_BLOCK_COUNT,             hparams.n_layer_all);
+    // [Hazkey Community Patch]
+    // 下のGGML_ASSERTは変換サーバごと停止するため、zenz-hc4の壊れたGGUFはその前に読込の失敗として扱う
+    if (arch == LLM_ARCH_ZENZ_HC4) {
+        uint32_t n_nextn = 0;
+        ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn, false);
+        if (hparams.n_layer_all == 0 || hparams.n_layer_all > LLAMA_MAX_LAYERS || n_nextn != 0) {
+            throw std::runtime_error(format("zenz-hc4: unsupported layer configuration (count = %u, nextn = %u)",
+                        hparams.n_layer_all, n_nextn));
+        }
+    }
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
     GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
@@ -1655,6 +1668,14 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             hparams.n_expert = 0;
             std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
         }
+    }
+
+    // [Hazkey Community Patch]
+    // zenz-hc4が対応するのは8エキスパートのTop-1のみ (理由は層数の検査と同じ)
+    if (arch == LLM_ARCH_ZENZ_HC4 &&
+            (hparams.n_expert != 8 || hparams.n_expert_used_max() != 1 || hparams.n_expert_groups != 0)) {
+        throw std::runtime_error(format("zenz-hc4: unsupported expert configuration (count = %u, used = %u, groups = %u)",
+                    hparams.n_expert, hparams.n_expert_used_max(), hparams.n_expert_groups));
     }
 
     if (arch == LLM_ARCH_WAVTOKENIZER_DEC) {
@@ -3854,6 +3875,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values
         case LLM_ARCH_LLAMA:
+        // [Hazkey Community Patch]
+        case LLM_ARCH_ZENZ_HC4:
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLAMA4:
         case LLM_ARCH_DECI:

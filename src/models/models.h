@@ -3650,3 +3650,21 @@ struct llama_model_domyn_edge : public llama_model_base {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
+// [Hazkey Community Patch]
+// zenz-v3.5
+struct llama_model_zenz_hc4 : public llama_model_base {
+    llama_model_zenz_hc4(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llama_model & model, const llm_graph_params & params);
+
+        ggml_tensor * build_hc_read(ggml_tensor * streams, ggml_tensor * router, ggml_tensor * router_b, ggml_tensor ** write) const;
+        ggml_tensor * build_engram(const llama_model & model, const llama_layer & layer, ggml_tensor * cur);
+        ggml_tensor * build_ffn_hc4(const llama_layer & layer, ggml_tensor * cur) const;
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};

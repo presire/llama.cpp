@@ -11692,6 +11692,36 @@ void ggml_compute_forward_dsv4_hc_comb(
     }
 }
 
+// [Hazkey Community Patch]
+// 下の2つの演算の、要素が連続する行をベクトル化して計算する
+// 元のループと丸めを揃えるため、GCCではFMAへの融合を止める (Clangは式の中でのみ融合するため、式の区切りを元のループと同じにする)
+#if defined(__GNUC__) && !defined(__clang__)
+#define GGML_DSV4_HC_NO_FMA __attribute__((optimize("fp-contract=off")))
+#else
+#define GGML_DSV4_HC_NO_FMA
+#endif
+
+GGML_DSV4_HC_NO_FMA
+static void ggml_dsv4_hc_pre_row_f32(int64_t n, float * GGML_RESTRICT dp, const float * const xp[4], const float w[4], float scale) {
+    for (int64_t k = 0; k < n; ++k) {
+        float sum = 0.0f;
+        sum += xp[0][k] * w[0];
+        sum += xp[1][k] * w[1];
+        sum += xp[2][k] * w[2];
+        sum += xp[3][k] * w[3];
+        dp[k] = scale * sum;
+    }
+}
+
+GGML_DSV4_HC_NO_FMA
+static void ggml_dsv4_hc_post_row_f32(int64_t n, float * GGML_RESTRICT dp, const float * xp, const float * rp, float pv) {
+    for (int64_t k = 0; k < n; ++k) {
+        float sum = xp[k] * pv;
+        sum += rp[k];
+        dp[k] = sum;
+    }
+}
+
 // ggml_compute_forward_dsv4_hc_pre
 
 static void ggml_compute_forward_dsv4_hc_pre_f32(
@@ -11733,6 +11763,27 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
     const int64_t dr  = (nr + nth - 1) / nth;
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    // [Hazkey Community Patch]
+    // 4系列で要素が連続する場合は、行単位で計算する
+    if (!gated && hc == 4 && nbx0 == sizeof(float) && nbd0 == sizeof(float)) {
+        for (int64_t ir = ir0; ir < ir1; ) {
+            const int64_t i0 = ir % n_embd;
+            const int64_t it = ir / n_embd;
+            const int64_t n  = MIN(n_embd - i0, ir1 - ir);
+
+            const float * xp[4];
+            float w[4];
+            for (int64_t ih = 0; ih < 4; ++ih) {
+                xp[ih] = (const float *) ((const char *) x->data + ih*nbx1 + it*nbx2) + i0;
+                w[ih]  = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+            }
+
+            ggml_dsv4_hc_pre_row_f32(n, (float *) ((char *) dst->data + it*nbd1) + i0, xp, w, scale);
+            ir += n;
+        }
+        return;
+    }
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0 = ir % n_embd;
@@ -11825,6 +11876,25 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const int64_t dr  = (nr + nth - 1) / nth;
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    // [Hazkey Community Patch]
+    // combが無く要素が連続する場合は、行単位で計算する
+    if (!comb && nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float)) {
+        for (int64_t ir = ir0; ir < ir1; ) {
+            const int64_t i0   = ir % n_embd;
+            const int64_t idst = (ir / n_embd) % hc;
+            const int64_t it   = ir / (n_embd * hc);
+            const int64_t n    = MIN(n_embd - i0, ir1 - ir);
+
+            const float * xp = (const float *) ((const char *) x->data        + it*nbx1) + i0;
+            const float * rp = (const float *) ((const char *) residual->data + idst*nbr1 + it*nbr2) + i0;
+            const float   pv = *(const float *) ((const char *) post->data    + idst*nbp0 + it*nbp1);
+
+            ggml_dsv4_hc_post_row_f32(n, (float *) ((char *) dst->data + idst*nbd1 + it*nbd2) + i0, xp, rp, pv);
+            ir += n;
+        }
+        return;
+    }
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0     = ir % n_embd;

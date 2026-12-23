@@ -608,6 +608,18 @@ struct llama_layer {
     struct ggml_tensor * engram_pre_gamma   = nullptr;
     struct ggml_tensor * engram_hc_scale    = nullptr;
 
+    // [Hazkey Community Patch]
+    // zenz-hc4: 残差4本の読み書きの重み、gateとupをまとめたFFN、直前のトークン列で引く表
+    struct ggml_tensor * hc_attn_router        = nullptr;
+    struct ggml_tensor * hc_attn_router_b      = nullptr;
+    struct ggml_tensor * hc_ffn_router         = nullptr;
+    struct ggml_tensor * hc_ffn_router_b       = nullptr;
+    struct ggml_tensor * ffn_gate_up           = nullptr;
+    struct ggml_tensor * zenz_engram_tables[3] = {};
+    struct ggml_tensor * zenz_engram_query     = nullptr;
+    struct ggml_tensor * zenz_engram_key       = nullptr;
+    struct ggml_tensor * zenz_engram_value     = nullptr;
+
     // MSA
     struct ggml_tensor * index_q_proj = nullptr;
     struct ggml_tensor * index_k_proj = nullptr;

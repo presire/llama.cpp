@@ -192,6 +192,9 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_INKLING2,         "inkling2"         },
     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
+    // [Hazkey Community Patch]
+    // zenz-v3.5
+    { LLM_ARCH_ZENZ_HC4,         "zenz-hc4"         },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 
@@ -927,6 +930,17 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_DSPARK_MASK_EMBD,                       "mask_embd" },
     { LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,                  "markov_ctx_mix" },
     { LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,                 "markov_ctx_norm" },
+    // [Hazkey Community Patch]
+    // zenz-hc4
+    { LLM_TENSOR_HC_ATTN_ROUTER,                         "blk.%d.hc_attn_router" },
+    { LLM_TENSOR_HC_FFN_ROUTER,                          "blk.%d.hc_ffn_router" },
+    { LLM_TENSOR_FFN_GATE_UP,                            "blk.%d.ffn_gate_up" },
+    { LLM_TENSOR_ENGRAM_TABLE2,                          "blk.%d.engram_table2" },
+    { LLM_TENSOR_ENGRAM_TABLE3,                          "blk.%d.engram_table3" },
+    { LLM_TENSOR_ENGRAM_TABLE4,                          "blk.%d.engram_table4" },
+    { LLM_TENSOR_ENGRAM_QUERY,                           "blk.%d.engram_query" },
+    { LLM_TENSOR_ENGRAM_KEY,                             "blk.%d.engram_key" },
+    { LLM_TENSOR_ENGRAM_VALUE,                           "blk.%d.engram_value" },
     { LLM_TENSOR_ENGRAM_KV,                              "blk.%d.engram_kv" },
     { LLM_TENSOR_ENGRAM_GATE,                            "blk.%d.engram_gate" },
     { LLM_TENSOR_ENGRAM_KV_B,                            "blk.%d.engram_kv_b" },
@@ -1369,6 +1383,17 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_DSPARK_MASK_EMBD,           {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
     {LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    // [Hazkey Community Patch]
+    // zenz-hc4
+    {LLM_TENSOR_HC_ATTN_ROUTER,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_FFN_ROUTER,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_FFN_GATE_UP,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ENGRAM_TABLE2,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_ENGRAM_TABLE3,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_ENGRAM_TABLE4,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_ENGRAM_QUERY,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ENGRAM_KEY,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_ENGRAM_VALUE,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ENGRAM_KV,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ENGRAM_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_ENGRAM_KV_B,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},

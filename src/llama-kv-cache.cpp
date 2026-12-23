@@ -1246,6 +1246,11 @@ bool llama_kv_cache::get_can_shift() const {
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
     }
+    // [Hazkey Community Patch]
+    // zenz-hc4は直前のトークン列で表を引くため、位置をずらすと計算済みのK / Vと合わなくなる
+    if (model.arch == LLM_ARCH_ZENZ_HC4) {
+        return false;
+    }
     if (hparams.n_pos_per_embd() > 1) {
         return false;
     }
@@ -2139,7 +2144,9 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
 
 bool llama_kv_cache::has_cell_ext() const {
     // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
-    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+    // [Hazkey Community Patch]
+    // zenz-hc4も直前のトークンIDを使用するため、状態の保存と復元に含める
+    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0 || model.arch == LLM_ARCH_ZENZ_HC4;
 }
 
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
